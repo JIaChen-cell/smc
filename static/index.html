@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SMC / FVG / iFVG 量化结构分析工作台</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <style>
+    body {
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+      background-color: #090d16;
+      color: #e2e8f0;
+    }
+    .font-mono-num {
+      font-family: 'JetBrains Mono', monospace;
+      font-variant-numeric: tabular-nums;
+    }
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: #0f172a; }
+    ::-webkit-scrollbar-thumb { background: #334155; border-radius: 9999px; }
+    ::-webkit-scrollbar-thumb:hover { background: #475569; }
+    canvas { touch-action: none; }
+  </style>
+</head>
+<body class="min-h-screen flex flex-col selection:bg-sky-500/30">
+
+  <!-- 顶部导航与参数控制台 -->
+  <header class="border-b border-slate-800/90 bg-slate-900/90 backdrop-blur sticky top-0 z-30">
+    <div class="max-w-[1600px] mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+      <div class="flex items-center gap-3">
+        <div class="w-9 h-9 rounded-xl bg-gradient-to-br from-sky-500 to-indigo-600 flex items-center justify-center shadow-lg shadow-sky-500/20">
+          <svg class="w-5 h-5 text-white" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M3 17l6-6 4 4 8-8M14 7h7v7"/>
+          </svg>
+        </div>
+        <div>
+          <div class="flex items-center gap-2">
+            <h1 class="text-base font-bold tracking-tight text-white">SMC & iFVG 结构分析工作台</h1>
+            <span class="px-2 py-0.5 text-[11px] font-medium rounded-full bg-sky-500/15 text-sky-400 border border-sky-500/30">Pro Web</span>
+          </div>
+          <p class="text-xs text-slate-400">无未来函数 Swing · BOS / CHoCH · 公允价值缺口与模拟交易</p>
+        </div>
+      </div>
+
+      <div class="flex flex-wrap items-center gap-2.5">
+        <div class="flex items-center bg-slate-950 border border-slate-700/80 rounded-xl px-3 py-1.5 focus-within:border-sky-500 transition">
+          <span class="text-xs text-slate-400 mr-2">标的</span>
+          <input id="inputSymbol" type="text" value="NVDA" placeholder="如 NVDA"
+                 class="w-20 bg-transparent text-sm font-bold text-white uppercase focus:outline-none font-mono-num" />
+        </div>
+
+        <div class="flex items-center bg-slate-950 border border-slate-700/80 rounded-xl p-1" id="tfGroup">
+          <button data-tf="15m" class="tf-btn px-2.5 py-1 text-xs font-medium rounded-lg text-slate-400 hover:text-white transition">15M</button>
+          <button data-tf="1h"  class="tf-btn px-2.5 py-1 text-xs font-medium rounded-lg text-slate-400 hover:text-white transition">1H</button>
+          <button data-tf="4h"  class="tf-btn px-2.5 py-1 text-xs font-semibold rounded-lg bg-sky-600 text-white shadow">4H</button>
+          <button data-tf="1d"  class="tf-btn px-2.5 py-1 text-xs font-medium rounded-lg text-slate-400 hover:text-white transition">1D</button>
+          <button data-tf="1wk" class="tf-btn px-2.5 py-1 text-xs font-medium rounded-lg text-slate-400 hover:text-white transition">1W</button>
+        </div>
+
+        <div class="flex items-center bg-slate-950 border border-slate-700/80 rounded-xl px-3 py-1.5" title="确认波段高低点所需的左右K线数">
+          <span class="text-xs text-slate-400 mr-2">Swing</span>
+          <input id="inputSwing" type="number" min="2" max="15" value="4"
+                 class="w-11 bg-transparent text-sm font-semibold text-white text-center focus:outline-none font-mono-num" />
+        </div>
+
+        <div class="flex items-center bg-slate-950 border border-slate-700/80 rounded-xl px-3 py-1.5" title="过滤微小杂波缺口的最小百分比">
+          <span class="text-xs text-slate-400 mr-1.5">FVG过滤%</span>
+          <input id="inputMinFvg" type="number" step="0.02" min="0" max="5" value="0.10"
+                 class="w-14 bg-transparent text-sm font-semibold text-white text-center focus:outline-none font-mono-num" />
+        </div>
+
+        <button id="btnAnalyze"
+                class="px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 active:scale-[0.99] text-white text-xs font-semibold shadow-lg shadow-sky-600/20 flex items-center gap-1.5 transition cursor-pointer">
+          <svg id="spinnerIcon" class="w-4 h-4 hidden animate-spin" fill="none" viewBox="0 0 24 24">
+            <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+            <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z"></path>
+          </svg>
+          <span>刷新分析</span>
+        </button>
+
+        <button id="btnSavePng"
+                class="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-medium flex items-center gap-1.5 transition cursor-pointer"
+                title="保存高清静态图表到本地 smc_charts 目录">
+          <svg class="w-4 h-4 text-emerald-400" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M4 16v2a2 2 0 002 2h12a2 2 0 002-2v-2M7 10l5 5 5-5M12 15V3"/>
+          </svg>
+          <span>保存PNG</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- 快捷自选股栏 -->
+    <div class="max-w-[1600px] mx-auto px-4 pb-2.5 flex items-center gap-2 overflow-x-auto text-xs">
+      <span class="text-slate-500 shrink-0">快捷自选:</span>
+      <div class="flex items-center gap-1.5" id="watchlistBar">
+        <button data-sym="NVDA" class="watch-pill px-2.5 py-0.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 text-slate-200 border border-slate-700/70 font-mono-num transition">NVDA</button>
+        <button data-sym="AAPL" class="watch-pill px-2.5 py-0.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 text-slate-200 border border-slate-700/70 font-mono-num transition">AAPL</button>
+        <button data-sym="TSLA" class="watch-pill px-2.5 py-0.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 text-slate-200 border border-slate-700/70 font-mono-num transition">TSLA</button>
+        <button data-sym="MSFT" class="watch-pill px-2.5 py-0.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 text-slate-200 border border-slate-700/70 font-mono-num transition">MSFT</button>
+        <button data-sym="META" class="watch-pill px-2.5 py-0.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 text-slate-200 border border-slate-700/70 font-mono-num transition">META</button>
+        <button data-sym="AMD"  class="watch-pill px-2.5 py-0.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 text-slate-200 border border-slate-700/70 font-mono-num transition">AMD</button>
+        <button data-sym="QQQ"  class="watch-pill px-2.5 py-0.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 text-slate-200 border border-slate-700/70 font-mono-num transition">QQQ</button>
+        <button data-sym="SPY"  class="watch-pill px-2.5 py-0.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 text-slate-200 border border-slate-700/70 font-mono-num transition">SPY</button>
+      </div>
+    </div>
+  </header>
+
+  <!-- 消息提示浮层 -->
+  <div id="toastBanner" class="fixed bottom-5 right-5 z-50 hidden max-w-md px-4 py-3 rounded-xl border shadow-2xl backdrop-blur text-xs font-medium transition-all"></div>
+
+  <!-- 主体工作区 -->
+  <main class="flex-1 max-w-[1600px] w-full mx-auto p-4 grid grid-cols-1 lg:grid-cols-12 gap-4">
+
+    <!-- 左侧主图表区域 (占 8 列) -->
+    <section class="lg:col-span-8 flex flex-col gap-3">
+      <div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
+        <div class="bg-slate-900/90 border border-slate-800 rounded-2xl p-3.5">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-xs text-slate-400">当前报价 / 涨跌</span>
+            <span id="statSession" class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-slate-800 text-slate-300">--</span>
+          </div>
+          <div class="mt-1 flex items-baseline gap-2">
+            <span id="statPrice" class="text-lg font-bold text-white font-mono-num">--</span>
+            <span id="statChange" class="text-xs font-semibold font-mono-num">--</span>
+          </div>
+          <div id="statQuoteMeta" class="mt-1 text-[10px] text-slate-500 font-mono-num truncate">等待实时行情...</div>
+        </div>
+
+        <div class="bg-slate-900/90 border border-slate-800 rounded-2xl p-3.5">
+          <div class="text-xs text-slate-400">SMC 市场结构趋势</div>
+          <div class="mt-1 flex items-center gap-2">
+            <span id="statTrend" class="px-2.5 py-0.5 rounded-lg text-xs font-bold tracking-wide bg-slate-800 text-slate-300">--</span>
+          </div>
+        </div>
+
+        <div class="bg-slate-900/90 border border-slate-800 rounded-2xl p-3.5">
+          <div class="text-xs text-slate-400">有效常规 FVG</div>
+          <div class="mt-1 flex items-baseline gap-2">
+            <span id="statActiveFvg" class="text-lg font-bold text-emerald-400 font-mono-num">0</span>
+            <span class="text-xs text-slate-500">个未回补</span>
+          </div>
+        </div>
+
+        <div class="bg-slate-900/90 border border-slate-800 rounded-2xl p-3.5">
+          <div class="text-xs text-slate-400">有效反转 iFVG</div>
+          <div class="mt-1 flex items-baseline gap-2">
+            <span id="statActiveIfvg" class="text-lg font-bold text-amber-400 font-mono-num">0</span>
+            <span class="text-xs text-slate-500">个未回测</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- 交互式 K 线画布卡片 -->
+      <div class="bg-slate-900/90 border border-slate-800 rounded-2xl p-3 flex flex-col flex-1 min-h-[520px]">
+        <div class="flex flex-wrap items-center justify-between gap-2 pb-2.5 mb-2 border-b border-slate-800/80 text-xs">
+          <div class="flex flex-wrap items-center gap-3">
+            <label class="inline-flex items-center gap-1.5 cursor-pointer select-none text-slate-300">
+              <input id="chkStructure" type="checkbox" checked class="accent-sky-500 rounded" />
+              <span>BOS / CHoCH</span>
+            </label>
+            <label class="inline-flex items-center gap-1.5 cursor-pointer select-none text-slate-300">
+              <input id="chkActiveFvg" type="checkbox" checked class="accent-emerald-500 rounded" />
+              <span>有效 FVG</span>
+            </label>
+            <label class="inline-flex items-center gap-1.5 cursor-pointer select-none text-slate-300">
+              <input id="chkIfvg" type="checkbox" checked class="accent-amber-500 rounded" />
+              <span>反转 iFVG</span>
+            </label>
+            <label class="inline-flex items-center gap-1.5 cursor-pointer select-none text-slate-400">
+              <input id="chkMitigated" type="checkbox" class="accent-slate-500 rounded" />
+              <span>已失效历史缺口</span>
+            </label>
+            <label class="inline-flex items-center gap-1.5 cursor-pointer select-none text-slate-400">
+              <input id="chkSwings" type="checkbox" checked class="accent-indigo-500 rounded" />
+              <span>波段高低点</span>
+            </label>
+            <label class="inline-flex items-center gap-1.5 cursor-pointer select-none text-cyan-300 font-medium">
+              <input id="chkTradePlan" type="checkbox" checked class="accent-cyan-400 rounded" />
+              <span>交易计划线</span>
+            </label>
+          </div>
+
+          <div class="flex items-center gap-1.5">
+            <button id="btnZoomIn" class="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-mono-num" title="放大 K 线">＋</button>
+            <button id="btnZoomOut" class="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-mono-num" title="缩小 K 线">－</button>
+            <button id="btnResetView" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300" title="重置视图">重置</button>
+          </div>
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-2 text-xs font-mono-num text-slate-400 mb-2 px-1">
+          <div id="hudTitle" class="font-semibold text-slate-200">加载中...</div>
+          <div id="hudOhlc" class="flex items-center gap-3">
+            <span>移动鼠标查看单根 K 线详情 · 滚轮缩放 · 拖拽平移</span>
+          </div>
+        </div>
+
+        <div id="canvasWrapper" class="relative flex-1 min-h-[420px] w-full rounded-xl overflow-hidden bg-[#0b1120] border border-slate-800/80">
+          <canvas id="smcCanvas" class="w-full h-full block cursor-crosshair"></canvas>
+        </div>
+      </div>
+    </section>
+
+    <!-- 右侧交易计划、模拟盘与结构情报面板 (占 4 列) -->
+    <aside class="lg:col-span-4 bg-slate-900/90 border border-slate-800 rounded-2xl p-4 flex flex-col max-h-[820px]">
+      <div class="grid grid-cols-5 gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800 mb-3 text-[11px] font-medium">
+        <button data-tab="plan" class="tab-btn py-1.5 rounded-lg bg-sky-600 text-white shadow transition">
+          交易计划
+        </button>
+        <button data-tab="paper" class="tab-btn py-1.5 rounded-lg text-slate-400 hover:text-white transition">
+          模拟盘 (<span id="tabCountPos">0</span>)
+        </button>
+        <button data-tab="zones" class="tab-btn py-1.5 rounded-lg text-slate-400 hover:text-white transition">
+          缺口 (<span id="tabCountZones">0</span>)
+        </button>
+        <button data-tab="structures" class="tab-btn py-1.5 rounded-lg text-slate-400 hover:text-white transition">
+          结构 (<span id="tabCountStruct">0</span>)
+        </button>
+        <button data-tab="swings" class="tab-btn py-1.5 rounded-lg text-slate-400 hover:text-white transition">
+          极值 (<span id="tabCountSwings">0</span>)
+        </button>
+      </div>
+
+      <p id="panelHint" class="text-[11px] text-slate-500 mb-2.5">🎯 点击任意交易计划卡片，即可在左侧 K 线图中实时预览该计划的入场/止损/止盈点位。</p>
+
+      <div id="panelContent" class="flex-1 overflow-y-auto space-y-2.5 pr-1">
+        <div class="text-center py-12 text-xs text-slate-500">正在加载分析数据...</div>
+      </div>
+    </aside>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
