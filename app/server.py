@@ -11,6 +11,7 @@ import pandas as pd
 from app.config import CHARTS_DIR, LAST_ANALYSIS_STATE, STATIC_DIR
 from app.paper_trading import PAPER_ENGINE, send_order_to_futu_simulate
 from app.quotes import fetch_realtime_quote, reset_futu_quote_ctx
+from app.scanner import get_cached_scan, scan_sp500
 from app.strategy import run_smc_payload
 
 
@@ -101,6 +102,36 @@ class SMCRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/paper/state":
             self._send_json({"ok": True, "account": PAPER_ENGINE.get_summary()}, 200)
+            return
+
+        if path == "/api/scan_sp500":
+            qs = parse_qs(parsed.query)
+            if qs.get("cached", ["0"])[0] == "1":
+                cached = get_cached_scan()
+                if cached is not None:
+                    self._send_json(cached, 200)
+                    return
+                self._send_json({"ok": True, "cached": False, "results": [], "matched_count": 0, "scanned_count": 0}, 200)
+                return
+            try:
+                interval = qs.get("interval", ["4h"])[0]
+                pool_size = int(qs.get("pool_size", ["30"])[0])
+                max_dist = float(qs.get("max_dist", ["3.0"])[0])
+                min_wr = float(qs.get("min_wr", ["50.0"])[0])
+                swing_len = int(qs.get("swing_length", ["4"])[0])
+                min_fvg = float(qs.get("min_fvg", ["-1"])[0])
+                result = scan_sp500(
+                    interval=interval,
+                    pool_size=pool_size,
+                    max_dist=max_dist,
+                    min_wr=min_wr,
+                    swing_length=swing_len,
+                    min_fvg=min_fvg,
+                )
+                self._send_json(result, 200)
+            except Exception as exc:
+                traceback.print_exc()
+                self._send_json({"ok": False, "error": str(exc)}, 500)
             return
 
         if path == "/api/quote":

@@ -80,6 +80,15 @@
           <span>刷新分析</span>
         </button>
 
+        <button id="btnOpenScanner"
+                class="px-3.5 py-2 rounded-xl bg-amber-600/90 hover:bg-amber-500 active:scale-[0.99] text-white text-xs font-semibold shadow-lg shadow-amber-600/20 flex items-center gap-1.5 transition cursor-pointer"
+                title="扫描标普500大盘高胜率 SMC / FVG / iFVG 机会">
+          <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M21 21l-4.35-4.35M10.5 18a7.5 7.5 0 100-15 7.5 7.5 0 000 15z"/>
+          </svg>
+          <span>标普500高胜率扫描</span>
+        </button>
+
         <button id="btnSavePng"
                 class="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-medium flex items-center gap-1.5 transition cursor-pointer"
                 title="保存高清静态图表到本地 smc_charts 目录">
@@ -229,6 +238,96 @@
       </div>
     </aside>
   </main>
+
+  <!-- 标普500高胜率扫描弹窗 -->
+  <div id="scannerModal" class="fixed inset-0 z-40 hidden bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="w-full max-w-6xl max-h-[88vh] bg-slate-900 border border-slate-700/80 rounded-2xl shadow-2xl flex flex-col overflow-hidden">
+      <div class="px-5 py-3.5 border-b border-slate-800 flex items-center justify-between gap-3 bg-slate-900/95">
+        <div>
+          <h2 class="text-sm sm:text-base font-bold text-white flex items-center gap-2">
+            <span>标普500 高胜率 SMC / FVG 扫描器</span>
+            <span id="scanBadge" class="px-2 py-0.5 rounded-full text-[11px] font-medium bg-amber-500/15 text-amber-300 border border-amber-500/30">待扫描</span>
+          </h2>
+          <p class="text-[11px] text-slate-400 mt-0.5">优先排序已进入入场区的标的，再按预估胜率、期望值 R 与距入场区距离排序</p>
+        </div>
+        <button id="btnCloseScanner" class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-xs transition">关闭</button>
+      </div>
+
+      <!-- 筛选与参数栏 -->
+      <div class="px-5 py-3 border-b border-slate-800/90 bg-slate-950/60 flex flex-wrap items-center gap-2.5 text-xs">
+        <label class="flex items-center gap-1.5 text-slate-300">
+          <span class="text-slate-400">周期</span>
+          <select id="scanInterval" class="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-xs text-white focus:outline-none focus:border-sky-500">
+            <option value="15m">15M</option>
+            <option value="1h">1H</option>
+            <option value="4h" selected>4H</option>
+            <option value="1d">1D</option>
+            <option value="1wk">1W</option>
+          </select>
+        </label>
+        <label class="flex items-center gap-1.5 text-slate-300">
+          <span class="text-slate-400">股票池</span>
+          <select id="scanPoolSize" class="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-xs text-white focus:outline-none focus:border-sky-500">
+            <option value="30" selected>Top 30 (快)</option>
+            <option value="60">Top 60</option>
+            <option value="100">Top 100 (全)</option>
+          </select>
+        </label>
+        <label class="flex items-center gap-1.5 text-slate-300">
+          <span class="text-slate-400">最低胜率%</span>
+          <input id="scanMinWr" type="number" step="1" min="0" max="95" value="55"
+                 class="w-14 bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-xs text-white text-center font-mono-num focus:outline-none focus:border-sky-500" />
+        </label>
+        <label class="flex items-center gap-1.5 text-slate-300">
+          <span class="text-slate-400">距入场区≤%</span>
+          <input id="scanMaxDist" type="number" step="0.5" min="0" max="50" value="3.0" title="填 0 表示不限制距离"
+                 class="w-14 bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-xs text-white text-center font-mono-num focus:outline-none focus:border-sky-500" />
+        </label>
+        <label class="flex items-center gap-1.5 text-slate-300">
+          <span class="text-slate-400">Swing</span>
+          <input id="scanSwing" type="number" min="2" max="15" value="4"
+                 class="w-12 bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-xs text-white text-center font-mono-num focus:outline-none focus:border-sky-500" />
+        </label>
+        <button id="btnRunScan" class="ml-auto px-4 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-semibold flex items-center gap-1.5 transition cursor-pointer">
+          <svg id="scanSpinner" class="w-3.5 h-3.5 hidden animate-spin" fill="none" viewBox="0 0 24 24">
+            <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+            <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z"></path>
+          </svg>
+          <span>开始扫描</span>
+        </button>
+      </div>
+
+      <!-- 扫描状态摘要 -->
+      <div id="scanSummary" class="px-5 py-2 border-b border-slate-800/80 text-[11px] text-slate-400 flex flex-wrap items-center justify-between gap-2">
+        <span>点击「开始扫描」拉取实时 K 线并回测筛选高胜率机会（Top 30 约需 5-12 秒）。</span>
+      </div>
+
+      <!-- 结果表格 -->
+      <div class="flex-1 overflow-auto p-4">
+        <table class="w-full text-left border-collapse text-xs">
+          <thead class="sticky top-0 bg-slate-900 text-slate-400 text-[11px] border-b border-slate-800 select-none">
+            <tr>
+              <th class="py-2 px-2.5 scan-sort-th cursor-pointer hover:text-white transition" data-sort="symbol">标的 <span class="sort-icon text-slate-600 ml-0.5">↕</span></th>
+              <th class="py-2 px-2.5 scan-sort-th cursor-pointer hover:text-white transition" data-sort="price">现价 / 涨跌 <span class="sort-icon text-slate-600 ml-0.5">↕</span></th>
+              <th class="py-2 px-2.5 scan-sort-th cursor-pointer hover:text-white transition" data-sort="side">趋势 / 方向 <span class="sort-icon text-slate-600 ml-0.5">↕</span></th>
+              <th class="py-2 px-2.5 scan-sort-th cursor-pointer hover:text-white transition" data-sort="estimated_win_rate">预估胜率 <span class="sort-icon text-slate-600 ml-0.5">↕</span></th>
+              <th class="py-2 px-2.5 scan-sort-th cursor-pointer hover:text-white transition" data-sort="expectancy_r">期望 / 样本 <span class="sort-icon text-slate-600 ml-0.5">↕</span></th>
+              <th class="py-2 px-2.5">入场区间</th>
+              <th class="py-2 px-2.5 scan-sort-th cursor-pointer hover:text-white transition" data-sort="dist_pct">距入场 <span class="sort-icon text-slate-600 ml-0.5">↕</span></th>
+              <th class="py-2 px-2.5">止损 / TP2</th>
+              <th class="py-2 px-2.5 scan-sort-th cursor-pointer hover:text-white transition" data-sort="rr_ratio">盈亏比 <span class="sort-icon text-slate-600 ml-0.5">↕</span></th>
+              <th class="py-2 px-2.5 text-right">操作</th>
+            </tr>
+          </thead>
+          <tbody id="scanTableBody" class="divide-y divide-slate-800/70 font-mono-num">
+            <tr>
+              <td colspan="10" class="py-12 text-center text-slate-500 font-sans">暂无扫描结果，请点击右上角「开始扫描」。</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
 
   <script src="/static/app.js"></script>
 </body>

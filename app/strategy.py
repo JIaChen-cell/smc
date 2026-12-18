@@ -17,52 +17,69 @@ def format_ts(ts, is_daily: bool) -> str:
     return s[:10] if is_daily else s[:16]
 
 
+def _local_atr(candles: list, end_index: int, window: int = 20) -> float:
+    """计算指定 K 线位置之前的局部 ATR，避免回测使用未来波动率"""
+    start = max(0, end_index - window + 1)
+    subset = candles[start : end_index + 1]
+    if not subset:
+        return 0.5
+    ranges = [c["high"] - c["low"] for c in subset]
+    ref_close = subset[-1]["close"]
+    return float(np.mean(ranges)) if ranges else max(ref_close * 0.015, 0.5)
+
+
 def _simulate_zone_trade(candles: list, start_bar: int, direction: str, top: float, bottom: float, atr: float) -> dict:
     """基于历史 K 线真实推演单个 FVG / iFVG 区域的回踩入场与 1.5R / 2.0R 止盈止损结果"""
-    entry_price = (top + bottom) / 2.0
-    zone_height = max(abs(top - bottom), atr * 0.35)
-    risk = max(zone_height * 0.85, atr * 0.45)
+    e_low = min(top, bottom)
+    e_high = max(top, bottom)
+    entry_price = (e_low + e_high) / 2.0
+    # 与 _build_plan_card 保持完全一致的止损规则
+    pad = max((e_high - e_low) * 0.55, atr * 0.55)
 
     if direction == "BULLISH":
-        sl = bottom - risk * 0.5
-        risk_dist = max(entry_price - sl, 1e-4)
+        sl = e_low - pad
+        risk_dist = max(entry_price - sl, atr * 0.3, 0.05)
         tp15 = entry_price + risk_dist * 1.5
         tp20 = entry_price + risk_dist * 2.0
     else:
-        sl = top + risk * 0.5
-        risk_dist = max(sl - entry_price, 1e-4)
+        sl = e_high + pad
+        risk_dist = max(sl - entry_price, atr * 0.3, 0.05)
         tp15 = entry_price - risk_dist * 1.5
         tp20 = entry_price - risk_dist * 2.0
 
     entered = False
     hit_15 = False
     hit_20 = False
+    active_sl = sl
 
     for j in range(start_bar + 1, len(candles)):
         c = candles[j]
         if not entered:
-            if c["low"] <= top and c["high"] >= bottom:
+            if c["low"] <= e_high and c["high"] >= e_low:
                 entered = True
             continue
 
         if direction == "BULLISH":
-            if c["low"] <= sl:
-                return {"entered": True, "win_15": hit_15, "win_20": hit_20, "r_res": 1.5 if hit_15 else -1.0}
-            if c["high"] >= tp15:
+            if c["low"] <= active_sl:
+                # 若已摸到 TP1.5 并推保本，按减仓 50% (+0.75R) 计算
+                return {"entered": True, "win_15": hit_15, "win_20": hit_20, "r_res": 0.75 if hit_15 else -1.0}
+            if not hit_15 and c["high"] >= tp15:
                 hit_15 = True
+                active_sl = entry_price
             if c["high"] >= tp20:
                 hit_20 = True
-                return {"entered": True, "win_15": True, "win_20": True, "r_res": 2.0}
+                return {"entered": True, "win_15": True, "win_20": True, "r_res": 1.75}
         else:
-            if c["high"] >= sl:
-                return {"entered": True, "win_15": hit_15, "win_20": hit_20, "r_res": 1.5 if hit_15 else -1.0}
-            if c["low"] <= tp15:
+            if c["high"] >= active_sl:
+                return {"entered": True, "win_15": hit_15, "win_20": hit_20, "r_res": 0.75 if hit_15 else -1.0}
+            if not hit_15 and c["low"] <= tp15:
                 hit_15 = True
+                active_sl = entry_price
             if c["low"] <= tp20:
                 hit_20 = True
-                return {"entered": True, "win_15": True, "win_20": True, "r_res": 2.0}
+                return {"entered": True, "win_15": True, "win_20": True, "r_res": 1.75}
 
-    return {"entered": entered, "win_15": hit_15, "win_20": hit_20, "r_res": 1.5 if hit_15 else None}
+    return {"entered": entered, "win_15": hit_15, "win_20": hit_20, "r_res": 0.75 if hit_15 else None}
 
 
 def generate_trading_plan_and_stats(analyzer: SMCAnalyzer, candles: list, swings: list, structures: list, fvgs: list) -> dict:
@@ -78,12 +95,14 @@ def generate_trading_plan_and_stats(analyzer: SMCAnalyzer, candles: list, swings
     fvg_trades = []
     ifvg_trades = []
     for f in fvgs:
-        res_fvg = _simulate_zone_trade(candles, f["created_index"], f["direction"], f["top"], f["bottom"], atr)
+        fvg_atr = _local_atr(candles, f["created_index"])
+        res_fvg = _simulate_zone_trade(candles, f["created_index"], f["direction"], f["top"], f["bottom"], fvg_atr)
         if res_fvg["entered"] and res_fvg["r_res"] is not None:
             fvg_trades.append(res_fvg)
 
         if f["is_inverted"] and f["inverted_index"] is not None and f["ifvg_direction"]:
-            res_ifvg = _simulate_zone_trade(candles, f["inverted_index"], f["ifvg_direction"], f["top"], f["bottom"], atr)
+            ifvg_atr = _local_atr(candles, f["inverted_index"])
+            res_ifvg = _simulate_zone_trade(candles, f["inverted_index"], f["ifvg_direction"], f["top"], f["bottom"], ifvg_atr)
             if res_ifvg["entered"] and res_ifvg["r_res"] is not None:
                 ifvg_trades.append(res_ifvg)
 
@@ -171,14 +190,16 @@ def generate_trading_plan_and_stats(analyzer: SMCAnalyzer, candles: list, swings
             tp1 = e_opt + risk_per_share * 1.5
             tp2_cand = next((h for h in unbroken_highs if h > e_opt + risk_per_share * 1.8), None)
             tp2 = tp2_cand if tp2_cand is not None else (e_opt + risk_per_share * 2.5)
-            tp3 = e_opt + risk_per_share * 3.5
+            tp3_cand = next((h for h in unbroken_highs if h > tp2 + risk_per_share * 0.2), None)
+            tp3 = tp3_cand if tp3_cand is not None else max(tp2 + risk_per_share, e_opt + risk_per_share * 3.5)
         else:
             sl = e_high + max((e_high - e_low) * 0.55, atr * 0.55)
             risk_per_share = max(sl - e_opt, atr * 0.3, 0.05)
             tp1 = e_opt - risk_per_share * 1.5
             tp2_cand = next((l for l in unbroken_lows if l < e_opt - risk_per_share * 1.8), None)
             tp2 = tp2_cand if tp2_cand is not None else (e_opt - risk_per_share * 2.5)
-            tp3 = e_opt - risk_per_share * 3.5
+            tp3_cand = next((l for l in unbroken_lows if l < tp2 - risk_per_share * 0.2), None)
+            tp3 = tp3_cand if tp3_cand is not None else min(tp2 - risk_per_share, e_opt - risk_per_share * 3.5)
 
         rr_ratio = round(abs(tp2 - e_opt) / max(risk_per_share, 1e-4), 1)
         risk_pct = round(risk_per_share / max(e_opt, 1e-4) * 100.0, 2)
@@ -217,7 +238,7 @@ def generate_trading_plan_and_stats(analyzer: SMCAnalyzer, candles: list, swings
             z1 = all_bull_zones[0]
             a_low, a_high = z1["bottom"], z1["top"]
             a_src = f"看涨{'反转 ' if z1['_kind'] == 'iFVG' else ''}{z1['_kind']} #{z1['id']} 支撑区"
-            a_wr = (ifvg_wr_15 if z1["_kind"] == "iFVG" else fvg_wr_15) + 5.5
+            a_wr = (ifvg_wr_15 if z1["_kind"] == "iFVG" else fvg_wr_15)
             a_reasons = list(confluence_reasons) + [
                 f"回踩下方 {a_src} (${a_low:.2f} - ${a_high:.2f}) 形成机构买盘共振"
             ]
@@ -225,7 +246,7 @@ def generate_trading_plan_and_stats(analyzer: SMCAnalyzer, candles: list, swings
             a_low = latest_close - atr * 0.85
             a_high = latest_close - atr * 0.35
             a_src = "ATR 斐波那契 OTE 回调区间"
-            a_wr = overall_wr_15 + 3.0
+            a_wr = overall_wr_15
             a_reasons = list(confluence_reasons) + ["等待价格回踩 0.618-0.786 OTE 折价区企稳"]
 
         if unbroken_highs:
@@ -239,7 +260,7 @@ def generate_trading_plan_and_stats(analyzer: SMCAnalyzer, candles: list, swings
             setup_source=a_src,
             entry_low=a_low,
             entry_high=a_high,
-            est_wr=a_wr + (4.0 if analyzer.current_trend == "BULLISH" else 0.0),
+            est_wr=a_wr,
             prob_weight=bull_prob,
             trigger_cond=f"价格回落至 ${min(a_low, a_high):.2f}-${max(a_low, a_high):.2f} 出现下影线止跌或小周期 CHoCH 确认后入场。",
             reasons=a_reasons,
@@ -251,7 +272,7 @@ def generate_trading_plan_and_stats(analyzer: SMCAnalyzer, candles: list, swings
             z2 = deeper_zones[0]
             b_low, b_high = z2["bottom"], z2["top"]
             b_src = f"深层看涨 {z2['_kind']} #{z2['id']} 机构需求区"
-            b_wr = (ifvg_wr_15 if z2["_kind"] == "iFVG" else fvg_wr_15) + 2.0
+            b_wr = (ifvg_wr_15 if z2["_kind"] == "iFVG" else fvg_wr_15)
             b_reasons = [
                 f"若 Plan A 浅回调未能守住，下方 {b_src} (${b_low:.2f}-${b_high:.2f}) 为第二道强防守",
                 "深折价区 (Deep Discount) 入场具备更优的盈亏比空间",
@@ -317,7 +338,7 @@ def generate_trading_plan_and_stats(analyzer: SMCAnalyzer, candles: list, swings
             z1 = all_bear_zones[0]
             a_low, a_high = z1["bottom"], z1["top"]
             a_src = f"看跌{'反转 ' if z1['_kind'] == 'iFVG' else ''}{z1['_kind']} #{z1['id']} 阻力区"
-            a_wr = (ifvg_wr_15 if z1["_kind"] == "iFVG" else fvg_wr_15) + 5.5
+            a_wr = (ifvg_wr_15 if z1["_kind"] == "iFVG" else fvg_wr_15)
             a_reasons = list(confluence_reasons) + [
                 f"反弹测试上方 {a_src} (${a_low:.2f} - ${a_high:.2f}) 形成机构抛压共振"
             ]
@@ -325,7 +346,7 @@ def generate_trading_plan_and_stats(analyzer: SMCAnalyzer, candles: list, swings
             a_low = latest_close + atr * 0.35
             a_high = latest_close + atr * 0.85
             a_src = "ATR 斐波那契 OTE 反弹阻力区"
-            a_wr = overall_wr_15 + 3.0
+            a_wr = overall_wr_15
             a_reasons = list(confluence_reasons) + ["等待价格反弹至 0.618-0.786 OTE 溢价区受阻"]
 
         if unbroken_lows:
@@ -339,7 +360,7 @@ def generate_trading_plan_and_stats(analyzer: SMCAnalyzer, candles: list, swings
             setup_source=a_src,
             entry_low=a_low,
             entry_high=a_high,
-            est_wr=a_wr + (4.0 if analyzer.current_trend == "BEARISH" else 0.0),
+            est_wr=a_wr,
             prob_weight=bear_prob,
             trigger_cond=f"价格反弹进入 ${min(a_low, a_high):.2f}-${max(a_low, a_high):.2f} 出现长上影线受阻或小周期 CHoCH 确认后做空。",
             reasons=a_reasons,
@@ -351,7 +372,7 @@ def generate_trading_plan_and_stats(analyzer: SMCAnalyzer, candles: list, swings
             z2 = higher_zones[0]
             b_low, b_high = z2["bottom"], z2["top"]
             b_src = f"深层看跌 {z2['_kind']} #{z2['id']} 机构供给区"
-            b_wr = (ifvg_wr_15 if z2["_kind"] == "iFVG" else fvg_wr_15) + 2.0
+            b_wr = (ifvg_wr_15 if z2["_kind"] == "iFVG" else fvg_wr_15)
             b_reasons = [
                 f"若短线轧空突破 Plan A 区域，上方 {b_src} (${b_low:.2f}-${b_high:.2f}) 为第二道核心供给带",
                 "高溢价区 (Deep Premium) 放空具备更高盈亏比与安全边际",

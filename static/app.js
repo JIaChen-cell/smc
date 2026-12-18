@@ -13,7 +13,10 @@ const state = {
   highlightStructIdx: null,
   activeTab: 'plan',
   selectedPlanId: 'plan_a',
-  isQuoteFetching: false
+  isQuoteFetching: false,
+  lastScanData: null,
+  scanSortKey: 'default',
+  scanSortDir: 'desc'
 };
 
 const TIMEFRAME_DEFAULT_FVG = {
@@ -23,6 +26,99 @@ const TIMEFRAME_DEFAULT_FVG = {
   '1d':  0.20,
   '1wk': 0.30
 };
+
+const DEFAULT_WATCHLIST = ['NVDA', 'AAPL', 'TSLA', 'MSFT', 'META', 'AMD', 'QQQ', 'SPY'];
+const WATCHLIST_STORAGE_KEY = 'smc_quick_watchlist';
+
+function loadWatchlist() {
+  try {
+    const raw = localStorage.getItem(WATCHLIST_STORAGE_KEY);
+    if (!raw) return [...DEFAULT_WATCHLIST];
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return [...new Set(parsed.map(s => String(s).trim().toUpperCase()).filter(Boolean))];
+    }
+  } catch (e) {
+    // 忽略本地存储异常
+  }
+  return [...DEFAULT_WATCHLIST];
+}
+
+function saveWatchlist(list) {
+  try {
+    localStorage.setItem(WATCHLIST_STORAGE_KEY, JSON.stringify(list));
+  } catch (e) {
+    // 忽略本地存储异常
+  }
+}
+
+function renderWatchlist() {
+  const bar = document.getElementById('watchlistBar');
+  if (!bar) return;
+  const list = loadWatchlist();
+  if (list.length === 0) {
+    bar.innerHTML = '<span class="text-slate-600 text-[11px]">暂无自选，可在扫描器中点击「添加自选」</span>';
+    return;
+  }
+  bar.innerHTML = list.map(sym => `
+    <span class="watch-chip inline-flex items-center gap-1 pl-2.5 pr-1 py-0.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 text-slate-200 border border-slate-700/70 font-mono-num transition">
+      <button type="button" data-sym="${sym}" class="watch-pill cursor-pointer hover:text-sky-300 transition">${sym}</button>
+      <button type="button" data-del-sym="${sym}" title="从自选移除 ${sym}"
+              class="btn-del-watch w-4 h-4 rounded flex items-center justify-center text-slate-400 hover:text-rose-400 hover:bg-rose-500/15 transition cursor-pointer leading-none">×</button>
+    </span>
+  `).join('');
+
+  bar.querySelectorAll('.watch-pill').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.getElementById('inputSymbol').value = btn.dataset.sym;
+      fetchAnalysis();
+    });
+  });
+
+  bar.querySelectorAll('.btn-del-watch').forEach(btn => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      removeFromWatchlist(btn.dataset.delSym);
+    });
+  });
+}
+
+function addToWatchlist(sym) {
+  const clean = String(sym || '').trim().toUpperCase();
+  if (!clean) return false;
+  const list = loadWatchlist();
+  if (list.includes(clean)) {
+    showToast(`${clean} 已在快捷自选中`, 'info');
+    return false;
+  }
+  list.push(clean);
+  saveWatchlist(list);
+  renderWatchlist();
+  showToast(`已将 ${clean} 添加到快捷自选`, 'success');
+  return true;
+}
+
+function removeFromWatchlist(sym) {
+  const clean = String(sym || '').trim().toUpperCase();
+  const list = loadWatchlist().filter(item => item !== clean);
+  saveWatchlist(list);
+  renderWatchlist();
+  syncScannerWatchButtons();
+  showToast(`已移除自选 ${clean}`, 'info');
+}
+
+function syncScannerWatchButtons() {
+  const set = new Set(loadWatchlist());
+  document.querySelectorAll('.btn-add-watch').forEach(btn => {
+    const sym = btn.dataset.addSym;
+    const added = set.has(sym);
+    btn.textContent = added ? '已添加' : '添加自选';
+    btn.disabled = added;
+    btn.className = added
+      ? 'btn-add-watch px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-[11px] font-semibold cursor-default'
+      : 'btn-add-watch px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-semibold transition cursor-pointer';
+  });
+}
 
 function showToast(msg, type = 'info') {
   const el = document.getElementById('toastBanner');
@@ -189,6 +285,39 @@ function renderSidePanel() {
     const planCardsHtml = plans.map(plan => {
       const isLong = plan.side === 'LONG';
       const isSelected = state.selectedPlanId === plan.id;
+      const curP = Number(d.latest_close || 0);
+      const inEntryZone = curP >= plan.entry_low && curP <= plan.entry_high;
+      let triggerBadgeHtml = '';
+      if (curP > 0) {
+        if (inEntryZone) {
+          const optDiff = plan.entry_optimal - curP;
+          const optSign = optDiff >= 0 ? '+' : '';
+          triggerBadgeHtml = `
+            <div class="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-cyan-500/15 border border-cyan-400/40 text-[11px] font-mono-num">
+              <span class="font-bold text-cyan-300 font-sans">● 已进入触发区</span>
+              <span class="text-cyan-200">距最佳挂单 ${optSign}$${optDiff.toFixed(2)}</span>
+            </div>
+          `;
+        } else if (curP < plan.entry_low) {
+          const pts = plan.entry_low - curP;
+          const pct = (pts / curP) * 100;
+          triggerBadgeHtml = `
+            <div class="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-sky-500/10 border border-sky-500/30 text-[11px] font-mono-num">
+              <span class="text-slate-300 font-sans">距触发还差</span>
+              <span class="font-bold text-sky-300">需上涨 +$${pts.toFixed(2)} (+${pct.toFixed(2)}%)</span>
+            </div>
+          `;
+        } else {
+          const pts = curP - plan.entry_high;
+          const pct = (pts / curP) * 100;
+          triggerBadgeHtml = `
+            <div class="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-[11px] font-mono-num">
+              <span class="text-slate-300 font-sans">距触发还差</span>
+              <span class="font-bold text-amber-300">需回调 -$${pts.toFixed(2)} (-${pct.toFixed(2)}%)</span>
+            </div>
+          `;
+        }
+      }
 
       const sideBadge = isLong
         ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
@@ -261,6 +390,8 @@ function renderSidePanel() {
             <span>风控仓位 (按1.5%净值止损): <strong class="text-amber-300">≤ ${plan.suggested_pos_pct}%</strong></span>
             <span>情景概率权重: <strong class="text-slate-200">${plan.probability_weight}%</strong></span>
           </div>
+
+          ${triggerBadgeHtml}
 
           <div class="text-[11px] text-amber-200/90 bg-amber-950/20 border border-amber-500/20 rounded-lg px-2.5 py-1.5 leading-relaxed">
             <strong>触发条件：</strong>${plan.trigger_condition}
@@ -1066,12 +1197,7 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   });
 
-  document.querySelectorAll('.watch-pill').forEach(pill => {
-    pill.addEventListener('click', () => {
-      document.getElementById('inputSymbol').value = pill.dataset.sym;
-      fetchAnalysis();
-    });
-  });
+  renderWatchlist();
 
   document.getElementById('inputSymbol').addEventListener('keydown', (e) => {
     if (e.key === 'Enter') fetchAnalysis();
@@ -1171,7 +1297,235 @@ document.addEventListener('DOMContentLoaded', () => {
 
   fetchAnalysis();
   setInterval(fetchRealtimeQuote, 3000);
+  initScannerEvents();
 });
+
+function initScannerEvents() {
+  const modal = document.getElementById('scannerModal');
+  const btnOpen = document.getElementById('btnOpenScanner');
+  const btnClose = document.getElementById('btnCloseScanner');
+  const btnRun = document.getElementById('btnRunScan');
+  if (!modal || !btnOpen) return;
+
+  const openModal = async () => {
+    modal.classList.remove('hidden');
+    document.getElementById('scanInterval').value = state.interval;
+    document.getElementById('scanSwing').value = document.getElementById('inputSwing').value || '4';
+    try {
+      const resp = await fetch('/api/scan_sp500?cached=1');
+      const json = await resp.json();
+      if (json.ok && json.results && json.results.length > 0) {
+        renderScannerResults(json);
+      }
+    } catch (e) {
+      // 忽略缓存读取异常
+    }
+  };
+
+  const closeModal = () => modal.classList.add('hidden');
+
+  btnOpen.addEventListener('click', openModal);
+  btnClose.addEventListener('click', closeModal);
+  modal.addEventListener('click', (e) => {
+    if (e.target === modal) closeModal();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !modal.classList.contains('hidden')) closeModal();
+  });
+
+  btnRun.addEventListener('click', runSp500Scan);
+
+  document.querySelectorAll('.scan-sort-th').forEach(th => {
+    th.addEventListener('click', () => {
+      const key = th.dataset.sort;
+      if (!key) return;
+      if (state.scanSortKey === key) {
+        state.scanSortDir = state.scanSortDir === 'desc' ? 'asc' : 'desc';
+      } else {
+        state.scanSortKey = key;
+        state.scanSortDir = (key === 'symbol' || key === 'dist_pct') ? 'asc' : 'desc';
+      }
+      updateScanSortIndicators();
+      if (state.lastScanData) {
+        renderScannerResults(state.lastScanData);
+      }
+    });
+  });
+}
+
+async function runSp500Scan() {
+  const interval = document.getElementById('scanInterval').value;
+  const poolSize = parseInt(document.getElementById('scanPoolSize').value, 10) || 30;
+  const minWr = parseFloat(document.getElementById('scanMinWr').value);
+  const maxDist = parseFloat(document.getElementById('scanMaxDist').value);
+  const swingLen = parseInt(document.getElementById('scanSwing').value, 10) || 4;
+
+  const btnRun = document.getElementById('btnRunScan');
+  const spinner = document.getElementById('scanSpinner');
+  const badge = document.getElementById('scanBadge');
+  const summary = document.getElementById('scanSummary');
+  const tbody = document.getElementById('scanTableBody');
+
+  btnRun.disabled = true;
+  spinner.classList.remove('hidden');
+  badge.textContent = '扫描中...';
+  badge.className = 'px-2 py-0.5 rounded-full text-[11px] font-medium bg-sky-500/15 text-sky-300 border border-sky-500/30';
+  summary.textContent = `正在并发扫描标普500 Top ${poolSize} (${interval.toUpperCase()}) 实时 K 线并回测 SMC 胜率，请稍候...`;
+  tbody.innerHTML = '<tr><td colspan="10" class="py-12 text-center text-sky-300 font-sans">正在分析标普500权重股...</td></tr>';
+
+  try {
+    const params = new URLSearchParams({
+      interval,
+      pool_size: poolSize,
+      min_wr: Number.isNaN(minWr) ? 55 : minWr,
+      max_dist: Number.isNaN(maxDist) ? 3.0 : maxDist,
+      swing_length: swingLen
+    });
+    const resp = await fetch(`/api/scan_sp500?${params.toString()}`);
+    const json = await resp.json();
+    if (!json.ok) {
+      throw new Error(json.error || '扫描失败');
+    }
+    renderScannerResults(json);
+  } catch (err) {
+    badge.textContent = '扫描失败';
+    badge.className = 'px-2 py-0.5 rounded-full text-[11px] font-medium bg-rose-500/15 text-rose-300 border border-rose-500/30';
+    summary.textContent = `扫描出错: ${err.message}`;
+    tbody.innerHTML = `<tr><td colspan="10" class="py-12 text-center text-rose-400 font-sans">${err.message}</td></tr>`;
+    showToast(`标普500扫描失败: ${err.message}`, 'error');
+  } finally {
+    btnRun.disabled = false;
+    spinner.classList.add('hidden');
+  }
+}
+
+function updateScanSortIndicators() {
+  document.querySelectorAll('.scan-sort-th').forEach(th => {
+    const icon = th.querySelector('.sort-icon');
+    if (!icon) return;
+    if (th.dataset.sort === state.scanSortKey) {
+      th.classList.add('text-sky-300');
+      icon.textContent = state.scanSortDir === 'asc' ? '▲' : '▼';
+      icon.className = 'sort-icon text-sky-400 ml-0.5';
+    } else {
+      th.classList.remove('text-sky-300');
+      icon.textContent = '↕';
+      icon.className = 'sort-icon text-slate-600 ml-0.5';
+    }
+  });
+}
+
+function getSortedScanResults(results) {
+  const list = [...(results || [])];
+  const key = state.scanSortKey;
+  if (!key || key === 'default') return list;
+  const dir = state.scanSortDir === 'asc' ? 1 : -1;
+  list.sort((a, b) => {
+    if (key === 'symbol' || key === 'side') {
+      return String(a[key] || '').localeCompare(String(b[key] || '')) * dir;
+    }
+    const va = Number(a[key]);
+    const vb = Number(b[key]);
+    return ((Number.isNaN(va) ? 0 : va) - (Number.isNaN(vb) ? 0 : vb)) * dir;
+  });
+  return list;
+}
+
+function renderScannerResults(data) {
+  state.lastScanData = data;
+  const badge = document.getElementById('scanBadge');
+  const summary = document.getElementById('scanSummary');
+  const tbody = document.getElementById('scanTableBody');
+
+  badge.textContent = `命中 ${data.matched_count} 只`;
+  badge.className = data.matched_count > 0
+    ? 'px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+    : 'px-2 py-0.5 rounded-full text-[11px] font-medium bg-slate-800 text-slate-300 border border-slate-700';
+
+  const failNote = data.failed_count > 0 ? ` · 跳过 ${data.failed_count} 只` : '';
+  summary.innerHTML = `
+    <span>周期 <strong class="text-white">${(data.interval || '').toUpperCase()}</strong> · 扫描 <strong class="text-white">${data.scanned_count}/${data.pool_size}</strong> 只${failNote} · 命中 <strong class="text-emerald-400">${data.matched_count}</strong> 只（入场区内 <strong class="text-cyan-300">${data.in_zone_count || 0}</strong> 只）</span>
+    <span class="font-mono-num text-slate-500">耗时 ${data.elapsed_sec}s · 更新于 ${data.updated_at}</span>
+  `;
+
+  if (!data.results || data.results.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="10" class="py-12 text-center text-slate-500 font-sans">当前筛选条件下暂无符合的标的，可适当放宽「距入场区≤%」或降低「最低胜率%」。</td></tr>';
+    return;
+  }
+
+  updateScanSortIndicators();
+  const sortedResults = getSortedScanResults(data.results);
+  const watchSet = new Set(loadWatchlist());
+  tbody.innerHTML = sortedResults.map(item => {
+    const isLong = item.side === 'LONG';
+    const sideBadge = isLong
+      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+      : 'bg-rose-500/15 text-rose-300 border-rose-500/30';
+    const chgColor = item.change_pct >= 0 ? 'text-emerald-400' : 'text-rose-400';
+    const chgSign = item.change_pct >= 0 ? '+' : '';
+    const distBadge = item.in_zone
+      ? '<span class="px-1.5 py-0.5 rounded bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 font-sans font-semibold">入场区内</span>'
+      : `<span class="text-slate-300">${item.dist_pct.toFixed(2)}%</span>`;
+    const expColor = item.expectancy_r >= 0 ? 'text-emerald-400' : 'text-rose-400';
+    const expSign = item.expectancy_r >= 0 ? '+' : '';
+    const trendLabel = item.trend === 'BULLISH' ? '多头' : (item.trend === 'BEARISH' ? '空头' : '震荡');
+    const isAdded = watchSet.has(item.symbol);
+    const addBtnClass = isAdded
+      ? 'btn-add-watch px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-[11px] font-semibold cursor-default'
+      : 'btn-add-watch px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-semibold transition cursor-pointer';
+
+    return `
+      <tr class="hover:bg-slate-800/50 transition">
+        <td class="py-2.5 px-2.5">
+          <div class="font-bold text-white">${item.symbol}</div>
+          <div class="text-[10px] text-slate-500 font-sans max-w-[140px] truncate" title="${item.setup_source}">${item.setup_source}</div>
+        </td>
+        <td class="py-2.5 px-2.5">
+          <div class="text-white font-semibold">$${item.price.toFixed(2)}</div>
+          <div class="text-[10px] ${chgColor}">${chgSign}${item.change_pct.toFixed(2)}%</div>
+        </td>
+        <td class="py-2.5 px-2.5 font-sans">
+          <div class="flex items-center gap-1.5">
+            <span class="px-1.5 py-0.5 rounded text-[10px] font-bold border ${sideBadge}">${isLong ? '做多' : '做空'}</span>
+            <span class="text-[10px] text-slate-400">${trendLabel}</span>
+          </div>
+        </td>
+        <td class="py-2.5 px-2.5">
+          <div class="text-cyan-300 font-bold text-sm">${item.estimated_win_rate.toFixed(1)}%</div>
+          <div class="text-[10px] text-slate-500">1.5R ${item.overall_wr_15}%</div>
+        </td>
+        <td class="py-2.5 px-2.5">
+          <div class="${expColor} font-semibold">${expSign}${item.expectancy_r.toFixed(2)}R</div>
+          <div class="text-[10px] text-slate-500">${item.total_samples} 样本</div>
+        </td>
+        <td class="py-2.5 px-2.5 text-slate-200">
+          <div>$${item.entry_low.toFixed(2)} - $${item.entry_high.toFixed(2)}</div>
+          <div class="text-[10px] text-slate-500">挂单 $${item.entry_opt.toFixed(2)}</div>
+        </td>
+        <td class="py-2.5 px-2.5">${distBadge}</td>
+        <td class="py-2.5 px-2.5">
+          <div class="text-rose-400">SL $${item.sl.toFixed(2)}</div>
+          <div class="text-emerald-400">TP2 $${item.tp2.toFixed(2)}</div>
+        </td>
+        <td class="py-2.5 px-2.5 text-sky-400 font-semibold">1 : ${item.rr_ratio}</td>
+        <td class="py-2.5 px-2.5 text-right font-sans">
+          <button data-add-sym="${item.symbol}" ${isAdded ? 'disabled' : ''} class="${addBtnClass}">
+            ${isAdded ? '已添加' : '添加自选'}
+          </button>
+        </td>
+      </tr>
+    `;
+  }).join('');
+
+  tbody.querySelectorAll('.btn-add-watch').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const sym = btn.dataset.addSym;
+      if (addToWatchlist(sym)) {
+        syncScannerWatchButtons();
+      }
+    });
+  });
+}
 
 async function fetchRealtimeQuote() {
   if (!state.data || state.data.is_mock || state.isQuoteFetching) return;
@@ -1202,7 +1556,12 @@ async function fetchRealtimeQuote() {
     updateSummaryCards();
     drawChart();
 
-    if (state.activeTab === 'paper') {
+    if (state.activeTab === 'plan') {
+      const panelEl = document.getElementById('panelContent');
+      if (panelEl && !panelEl.contains(document.activeElement)) {
+        renderSidePanel();
+      }
+    } else if (state.activeTab === 'paper') {
       const panelEl = document.getElementById('panelContent');
       if (panelEl && !panelEl.contains(document.activeElement)) {
         renderSidePanel();
