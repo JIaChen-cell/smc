@@ -6,6 +6,35 @@ from typing import List, Optional, Dict, Any
 import matplotlib.pyplot as plt
 import matplotlib.patches as patches
 
+
+def _ensure_ascii_ca_bundle():
+    """Windows 下 libcurl 无法加载含非 ASCII 字符路径的 CA 证书，自动复制到纯英文路径。"""
+    if os.name != "nt":
+        return
+    try:
+        import certifi
+        import shutil
+        import tempfile
+
+        src = certifi.where()
+        if src.isascii():
+            return
+
+        candidates = [
+            os.path.join(tempfile.gettempdir(), "smc_cacert.pem"),
+            os.path.join(os.environ.get("PUBLIC", r"C:\Users\Public"), "smc_cacert.pem"),
+        ]
+        dst = next((p for p in candidates if p.isascii()), candidates[0])
+        if not os.path.exists(dst) or os.path.getsize(dst) != os.path.getsize(src) or os.path.getmtime(dst) < os.path.getmtime(src):
+            shutil.copyfile(src, dst)
+        os.environ["CURL_CA_BUNDLE"] = dst
+        os.environ["SSL_CERT_FILE"] = dst
+    except Exception:
+        pass
+
+
+_ensure_ascii_ca_bundle()
+
 try:
     import yfinance as yf
     HAS_YF = True

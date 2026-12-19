@@ -1,5 +1,9 @@
 """SMC / FVG / iFVG 量化结构分析工作台启动入口"""
 
+from smc_fvg_ifvg_analyzer import _ensure_ascii_ca_bundle
+
+_ensure_ascii_ca_bundle()
+
 from app.paper_trading import PAPER_ENGINE, PaperTradingEngine, send_order_to_futu_simulate
 from app.quotes import fetch_realtime_quote, reset_futu_quote_ctx as _reset_futu_quote_ctx
 from app.server import SMCRequestHandler, start_server

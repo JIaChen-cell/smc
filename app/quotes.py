@@ -2,6 +2,7 @@ import math
 import atexit
 import socket
 import threading
+import urllib.request
 from datetime import datetime
 from typing import Optional
 import pytz
@@ -236,11 +237,82 @@ def _fetch_yfinance_quote(symbol: str, session_hint: str) -> Optional[dict]:
         return None
 
 
+def _fetch_sina_quote(symbol: str, session_hint: str) -> Optional[dict]:
+    """使用新浪财经接口获取美股全时段实时报价（支持夜盘 / 盘前 / 盘中 / 盘后）"""
+    try:
+        clean_sym = symbol.split(".")[-1].strip().lower()
+        if not clean_sym:
+            return None
+        url = f"https://hq.sinajs.cn/list=gb_{clean_sym}"
+        req = urllib.request.Request(
+            url,
+            headers={
+                "Referer": "https://finance.sina.com.cn",
+                "User-Agent": "Mozilla/5.0",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=3.0) as resp:
+            raw = resp.read().decode("gbk", errors="ignore")
+        if '="' not in raw:
+            return None
+        payload = raw.split('="', 1)[1].rsplit('"', 1)[0]
+        if not payload:
+            return None
+        parts = payload.split(",")
+        if len(parts) < 27:
+            return None
+
+        reg_price = float(parts[1]) if _is_valid_price(parts[1]) else None
+        prev_close = float(parts[26]) if _is_valid_price(parts[26]) else None
+        ext_price = float(parts[21]) if _is_valid_price(parts[21]) else None
+
+        price = None
+        chg_pct = None
+        base_ref = None
+
+        if session_hint in ("夜盘", "盘前", "盘后") and ext_price is not None:
+            price = ext_price
+            base_ref = reg_price or prev_close or price
+            try:
+                raw_ext_chg = float(parts[22])
+                if math.isfinite(raw_ext_chg):
+                    chg_pct = raw_ext_chg
+            except (TypeError, ValueError):
+                pass
+        elif reg_price is not None:
+            price = reg_price
+            base_ref = prev_close or price
+            try:
+                raw_reg_chg = float(parts[2])
+                if math.isfinite(raw_reg_chg):
+                    chg_pct = raw_reg_chg
+            except (TypeError, ValueError):
+                pass
+
+        if price is None:
+            return None
+
+        if chg_pct is None:
+            chg_pct = ((price - base_ref) / base_ref * 100.0) if base_ref else 0.0
+
+        return {
+            "price": round(price, 4),
+            "prev_close": round(base_ref, 4),
+            "change_pct": round(chg_pct, 2),
+            "session": session_hint,
+            "source": "Sina Finance",
+        }
+    except Exception:
+        return None
+
+
 def fetch_realtime_quote(symbol: str) -> Optional[dict]:
-    """拉取全时段美股实时报价：优先 FutuOpenD（含夜盘），不可用时自动降级 Yahoo Finance"""
+    """拉取全时段美股实时报价：优先 FutuOpenD，其次新浪财经（含夜盘实时成交），否则降级 Yahoo Finance"""
     sym = symbol.strip().upper() or "NVDA"
     session_hint = get_us_market_session()
     quote = _fetch_futu_quote(sym, session_hint)
+    if quote is None and session_hint in ("夜盘", "盘前", "盘后"):
+        quote = _fetch_sina_quote(sym, session_hint)
     if quote is None:
         quote = _fetch_yfinance_quote(sym, session_hint)
     if quote is None:
