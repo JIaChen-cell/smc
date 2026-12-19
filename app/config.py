@@ -11,7 +11,13 @@ if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
 try:
-    from smc_fvg_ifvg_analyzer import SMCAnalyzer, fetch_us_stock_data, generate_mock_ohlc
+    from smc_fvg_ifvg_analyzer import (
+        SMCAnalyzer,
+        aggregate_4h_ohlc,
+        fetch_us_stock_data,
+        generate_mock_ohlc,
+        local_atr_from_candles,
+    )
 except ImportError as e:
     print(f"❌ 导入 smc_fvg_ifvg_analyzer.py 失败: {e}")
     print("请确保 smc_web_dashboard.py 与 smc_fvg_ifvg_analyzer.py 位于同一个文件夹中！")

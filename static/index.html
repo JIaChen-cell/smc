@@ -89,6 +89,15 @@
           <span>标普500高胜率扫描</span>
         </button>
 
+        <button id="btnOpenDca"
+                class="px-3.5 py-2 rounded-xl bg-emerald-600/90 hover:bg-emerald-500 active:scale-[0.99] text-white text-xs font-semibold shadow-lg shadow-emerald-600/20 flex items-center gap-1.5 transition cursor-pointer"
+                title="QQQM 与 SPY 长期定投回撤分档、费率测算与历史回测">
+          <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M4 19h16M7 15l3-4 4 3 4-7"/>
+          </svg>
+          <span>QQQM/SPY 波段评估</span>
+        </button>
+
         <button id="btnSavePng"
                 class="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-medium flex items-center gap-1.5 transition cursor-pointer"
                 title="保存高清静态图表到本地 smc_charts 目录">
@@ -142,6 +151,7 @@
           <div class="mt-1 flex items-center gap-2">
             <span id="statTrend" class="px-2.5 py-0.5 rounded-lg text-xs font-bold tracking-wide bg-slate-800 text-slate-300">--</span>
           </div>
+          <div id="statHtfMeta" class="mt-1 text-[10px] text-slate-500 font-mono-num truncate">HTF -- · 区间 --</div>
         </div>
 
         <div class="bg-slate-900/90 border border-slate-800 rounded-2xl p-3.5">
@@ -184,6 +194,14 @@
             <label class="inline-flex items-center gap-1.5 cursor-pointer select-none text-slate-400">
               <input id="chkSwings" type="checkbox" checked class="accent-indigo-500 rounded" />
               <span>波段高低点</span>
+            </label>
+            <label class="inline-flex items-center gap-1.5 cursor-pointer select-none text-teal-300">
+              <input id="chkObLiq" type="checkbox" checked class="accent-teal-400 rounded" />
+              <span>OB / 流动性</span>
+            </label>
+            <label class="inline-flex items-center gap-1.5 cursor-pointer select-none text-amber-300">
+              <input id="chkSweeps" type="checkbox" checked class="accent-amber-400 rounded" />
+              <span>Sweep</span>
             </label>
             <label class="inline-flex items-center gap-1.5 cursor-pointer select-none text-cyan-300 font-medium">
               <input id="chkTradePlan" type="checkbox" checked class="accent-cyan-400 rounded" />
@@ -325,6 +343,144 @@
             </tr>
           </tbody>
         </table>
+      </div>
+    </div>
+  </div>
+
+
+  <!-- QQQM & SPY 定投分析弹窗 -->
+  <div id="dcaModal" class="fixed inset-0 z-40 hidden bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="w-full max-w-6xl max-h-[90vh] bg-slate-900 border border-slate-700/80 rounded-2xl shadow-2xl flex flex-col overflow-hidden">
+      <div class="px-5 py-3.5 border-b border-slate-800 flex items-center justify-between gap-3 bg-slate-900/95">
+        <div>
+          <h2 class="text-sm sm:text-base font-bold text-white flex items-center gap-2">
+            <span>QQQM &amp; SPY 波段时机与定投工作台</span>
+            <span id="dcaBadge" class="px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">准备就绪</span>
+          </h2>
+          <p class="text-[11px] text-slate-400 mt-0.5">多因子波段评分（0–100）、SMC 1D FVG/iFVG 支撑阻力、低吸/止损/止盈与盈亏比评估，附定投回测参考</p>
+        </div>
+        <button id="btnCloseDca" class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-xs transition cursor-pointer">关闭</button>
+      </div>
+
+      <!-- 参数控制栏 -->
+      <div class="px-5 py-3 border-b border-slate-800/90 bg-slate-950/60 flex flex-wrap items-center gap-3 text-xs">
+        <label class="flex items-center gap-1.5 text-slate-300">
+          <span class="text-slate-400">单期预算 $</span>
+          <input id="dcaBudget" type="number" step="5" min="10" max="1000000" value="225"
+                 class="w-20 bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-xs text-white text-center font-mono-num focus:outline-none focus:border-emerald-500" />
+        </label>
+        <label class="flex items-center gap-1.5 text-slate-300">
+          <span class="text-slate-400">QQQM 权重%</span>
+          <input id="dcaQqqmPct" type="number" step="5" min="0" max="100" value="70"
+                 class="w-16 bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-xs text-white text-center font-mono-num focus:outline-none focus:border-emerald-500" />
+          <span id="dcaSpyPctLabel" class="text-[11px] text-slate-500 font-mono-num">SPY 30%</span>
+        </label>
+        <label class="flex items-center gap-1.5 text-slate-300">
+          <span class="text-slate-400">定投频率</span>
+          <select id="dcaFreq" class="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-xs text-white focus:outline-none focus:border-emerald-500">
+            <option value="monthly" selected>每月定投</option>
+            <option value="biweekly">双周定投</option>
+            <option value="weekly">每周定投</option>
+          </select>
+        </label>
+        <label class="flex items-center gap-1.5 text-slate-300">
+          <span class="text-slate-400">回测区间</span>
+          <select id="dcaYears" class="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-xs text-white focus:outline-none focus:border-emerald-500">
+            <option value="1">近 1 年</option>
+            <option value="3" selected>近 3 年</option>
+            <option value="5">近 5 年</option>
+          </select>
+        </label>
+        <label class="flex items-center gap-1.5 text-slate-300">
+          <span class="text-slate-400">费率模式</span>
+          <select id="dcaFeeMode" class="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-xs text-white focus:outline-none focus:border-emerald-500">
+            <option value="usmart_sg" selected>uSMART SG 标准费率</option>
+            <option value="zero">零手续费 (0%)</option>
+          </select>
+        </label>
+        <button id="btnRunDca" class="ml-auto px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold flex items-center gap-1.5 transition cursor-pointer">
+          <svg id="dcaSpinner" class="w-3.5 h-3.5 hidden animate-spin" fill="none" viewBox="0 0 24 24">
+            <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+            <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z"></path>
+          </svg>
+          <span>计算并回测</span>
+        </button>
+      </div>
+
+      <!-- 主内容区 -->
+      <div id="dcaBody" class="flex-1 overflow-auto p-4 space-y-4">
+        <div id="dcaPlaceholder" class="py-12 text-center text-xs text-slate-500">
+          正在等待加载 QQQM 与 SPY 历史数据...
+        </div>
+
+        <div id="dcaContent" class="hidden space-y-4">
+          <!-- KPI 概览 -->
+          <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+            <div class="p-3 rounded-xl bg-slate-950/90 border border-slate-800">
+              <div class="text-slate-400">组合累计投入</div>
+              <div id="dcaKpiContributed" class="text-lg font-bold text-white font-mono-num mt-1">--</div>
+              <div id="dcaKpiOrders" class="text-[10px] text-slate-500 font-mono-num mt-0.5">--</div>
+            </div>
+            <div class="p-3 rounded-xl bg-slate-950/90 border border-slate-800">
+              <div class="text-slate-400">期末组合市值</div>
+              <div id="dcaKpiValue" class="text-lg font-bold text-cyan-300 font-mono-num mt-1">--</div>
+              <div id="dcaKpiSpan" class="text-[10px] text-slate-500 font-mono-num mt-0.5">--</div>
+            </div>
+            <div class="p-3 rounded-xl bg-slate-950/90 border border-slate-800">
+              <div class="text-slate-400">累计收益 / 收益率</div>
+              <div id="dcaKpiReturn" class="text-lg font-bold text-emerald-400 font-mono-num mt-1">--</div>
+              <div id="dcaKpiAnn" class="text-[10px] text-slate-500 font-mono-num mt-0.5">--</div>
+            </div>
+            <div class="p-3 rounded-xl bg-slate-950/90 border border-slate-800">
+              <div class="text-slate-400">累计交易费损耗</div>
+              <div id="dcaKpiFees" class="text-lg font-bold text-amber-300 font-mono-num mt-1">--</div>
+              <div id="dcaKpiCorr" class="text-[10px] text-slate-500 font-mono-num mt-0.5">--</div>
+            </div>
+          </div>
+
+          <!-- QQQM 与 SPY 并排诊断卡 -->
+          <div id="dcaEtfCards" class="grid grid-cols-1 lg:grid-cols-2 gap-3"></div>
+
+          <!-- 历史定投曲线图 -->
+          <div class="p-3.5 rounded-xl bg-slate-950/90 border border-slate-800 space-y-2">
+            <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div class="flex flex-wrap items-center gap-3">
+                <span class="font-semibold text-white">历史定投净值曲线对比</span>
+                <span class="inline-flex items-center gap-1 text-[11px] text-cyan-300"><span class="w-2.5 h-0.5 bg-cyan-400 inline-block"></span>组合市值</span>
+                <span class="inline-flex items-center gap-1 text-[11px] text-emerald-300"><span class="w-2.5 h-0.5 bg-emerald-400 inline-block"></span>100% QQQM</span>
+                <span class="inline-flex items-center gap-1 text-[11px] text-amber-300"><span class="w-2.5 h-0.5 bg-amber-400 inline-block"></span>100% SPY</span>
+                <span class="inline-flex items-center gap-1 text-[11px] text-slate-400"><span class="w-2.5 h-0.5 bg-slate-500 border-b border-dashed border-slate-400 inline-block"></span>累计投入</span>
+              </div>
+              <span id="dcaChartHud" class="text-[11px] font-mono-num text-slate-400">悬停查看各时期市值</span>
+            </div>
+            <div id="dcaCanvasWrapper" class="relative w-full h-[260px] rounded-lg overflow-hidden bg-[#0b1120] border border-slate-800/80">
+              <canvas id="dcaCanvas" class="w-full h-full block cursor-crosshair"></canvas>
+            </div>
+          </div>
+
+          <!-- 三方对比表 -->
+          <div class="overflow-x-auto rounded-xl border border-slate-800 bg-slate-950/80">
+            <table class="w-full text-left border-collapse text-xs font-mono-num">
+              <thead class="bg-slate-900/90 text-slate-400 text-[11px] font-sans border-b border-slate-800">
+                <tr>
+                  <th class="py-2 px-3">方案</th>
+                  <th class="py-2 px-3">累计投入</th>
+                  <th class="py-2 px-3">期末市值</th>
+                  <th class="py-2 px-3">净收益</th>
+                  <th class="py-2 px-3">累计收益率</th>
+                  <th class="py-2 px-3">参考年化*</th>
+                  <th class="py-2 px-3">累计手续费</th>
+                  <th class="py-2 px-3">费率损耗</th>
+                </tr>
+              </thead>
+              <tbody id="dcaCompareBody" class="divide-y divide-slate-800/70"></tbody>
+            </table>
+          </div>
+
+          <p class="text-[10px] text-slate-500 text-center">
+            * 参考年化按平均资金持有期估算；历史复权日线已含分红再投（Auto-Adjusted Close），回测结果仅作量化分析参考，不构成投资建议。
+          </p>
+        </div>
       </div>
     </div>
   </div>

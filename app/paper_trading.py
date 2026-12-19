@@ -36,10 +36,19 @@ class PaperTradingEngine:
         return self._default_state()
 
     def _save(self):
+        tmp_path = f"{self.db_path}.tmp"
         try:
-            with open(self.db_path, "w", encoding="utf-8") as f:
+            with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(self.state, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, self.db_path)
         except Exception as e:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
             print(f"⚠️ 保存模拟账户账本失败: {e}")
 
     def reset_account(self, initial_capital: float = 100000.0) -> dict:
@@ -81,6 +90,12 @@ class PaperTradingEngine:
             elif side == "SHORT" and current_price > 0 and current_price >= entry_price:
                 status = "OPEN"
                 fill_price = round(current_price, 2)
+
+            if stop_loss > 0:
+                if side == "LONG" and stop_loss >= fill_price:
+                    raise ValueError(f"做多止损位 (${stop_loss:.2f}) 必须低于入场价 (${fill_price:.2f})")
+                if side == "SHORT" and stop_loss <= fill_price:
+                    raise ValueError(f"做空止损位 (${stop_loss:.2f}) 必须高于入场价 (${fill_price:.2f})")
 
             margin_required = round(fill_price * qty, 2)
             if margin_required > self.state["cash"]:
@@ -210,6 +225,21 @@ class PaperTradingEngine:
 
                     if hit_tp1 and not p.get("tp1_hit"):
                         p["tp1_hit"] = True
+                        close_qty = p["qty"] // 2
+                        if close_qty > 0:
+                            close_p = p["tp1"]
+                            closed_margin = round(p["margin"] * (close_qty / p["qty"]), 2)
+                            part_pnl = round(((close_p - p["entry_price"]) if is_long else (p["entry_price"] - close_p)) * close_qty, 2)
+                            self.state["cash"] = round(self.state["cash"] + closed_margin + part_pnl, 2)
+                            self.state["history"].insert(0, {
+                                "id": f"{p['id']}-TP1", "symbol": p["symbol"], "side": p["side"], "qty": close_qty,
+                                "entry_price": p["entry_price"], "exit_price": close_p, "pnl": part_pnl,
+                                "pnl_pct": round(part_pnl / max(closed_margin, 1e-4) * 100.0, 2),
+                                "reason": "TP1 减仓 50% 并推保本", "plan_tag": p["plan_tag"],
+                                "closed_at": pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            })
+                            p["qty"] = p["qty"] - close_qty
+                            p["margin"] = round(p["margin"] - closed_margin, 2)
                         p["stop_loss"] = p["entry_price"]
 
                     unreal = ((last_price - p["entry_price"]) if is_long else (p["entry_price"] - last_price)) * p["qty"]

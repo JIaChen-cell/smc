@@ -2,6 +2,7 @@ import math
 import atexit
 import socket
 import threading
+import time
 import urllib.request
 from datetime import datetime
 from typing import Optional
@@ -26,6 +27,9 @@ except ImportError:
 
 _FUTU_QUOTE_LOCK = threading.Lock()
 _FUTU_QUOTE_CTX = None
+_YF_CACHE_LOCK = threading.Lock()
+_YF_CACHE = {}
+_YF_CACHE_TTL = 12.0
 
 
 def _is_valid_price(val) -> bool:
@@ -169,46 +173,39 @@ def _fetch_futu_quote(symbol: str, session_hint: str) -> Optional[dict]:
 
 
 def _fetch_yfinance_quote(symbol: str, session_hint: str) -> Optional[dict]:
-    """使用 Yahoo Finance 获取实时报价（支持盘前 / 盘中 / 盘后）"""
+    """使用 Yahoo Finance 获取实时报价（带 12 秒内存缓存防 429 限流，支持盘前 / 盘中 / 盘后）"""
     if yf is None:
         return None
+    now_ts = time.monotonic()
+    with _YF_CACHE_LOCK:
+        cached = _YF_CACHE.get(symbol)
+        if cached and (now_ts - cached[0]) < _YF_CACHE_TTL:
+            return dict(cached[1])
     try:
         ticker = yf.Ticker(symbol)
         info = ticker.info or {}
         market_state = str(info.get("marketState") or "").upper()
         prev_close = info.get("regularMarketPreviousClose") or info.get("previousClose")
         reg_price = info.get("regularMarketPrice")
-        reg_chg = info.get("regularMarketChangePercent")
         pre_price = info.get("preMarketPrice")
-        pre_chg = info.get("preMarketChangePercent")
         post_price = info.get("postMarketPrice")
-        post_chg = info.get("postMarketChangePercent")
 
         price = None
-        chg_pct = None
         session = session_hint
 
         if (market_state == "PRE" or session_hint == "盘前") and _is_valid_price(pre_price):
             price = float(pre_price)
             session = "盘前"
-            if pre_chg is not None and math.isfinite(float(pre_chg)):
-                chg_pct = float(pre_chg)
         elif (market_state in ("POST", "POSTPOST") or session_hint in ("盘后", "夜盘", "休市")) and _is_valid_price(post_price):
             price = float(post_price)
             session = "盘后" if market_state in ("POST", "POSTPOST") or session_hint == "盘后" else session_hint
-            if post_chg is not None and math.isfinite(float(post_chg)):
-                chg_pct = float(post_chg)
         elif _is_valid_price(reg_price):
             price = float(reg_price)
             session = "盘中" if market_state == "REGULAR" else session_hint
-            if reg_chg is not None and math.isfinite(float(reg_chg)):
-                chg_pct = float(reg_chg)
 
         if price is None:
             if _is_valid_price(reg_price):
                 price = float(reg_price)
-                if reg_chg is not None and math.isfinite(float(reg_chg)):
-                    chg_pct = float(reg_chg)
             else:
                 try:
                     fast_last = ticker.fast_info.get("lastPrice")
@@ -223,16 +220,18 @@ def _fetch_yfinance_quote(symbol: str, session_hint: str) -> Optional[dict]:
             return None
 
         base_ref = float(prev_close) if _is_valid_price(prev_close) else (float(reg_price) if _is_valid_price(reg_price) else price)
-        if chg_pct is None:
-            chg_pct = ((price - base_ref) / base_ref * 100.0) if base_ref else 0.0
+        chg_pct = ((price - base_ref) / base_ref * 100.0) if base_ref else 0.0
 
-        return {
+        result = {
             "price": round(price, 4),
             "prev_close": round(base_ref, 4),
             "change_pct": round(chg_pct, 2),
             "session": session,
             "source": "Yahoo Finance",
         }
+        with _YF_CACHE_LOCK:
+            _YF_CACHE[symbol] = (now_ts, dict(result))
+        return result
     except Exception:
         return None
 

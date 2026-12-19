@@ -5,8 +5,8 @@ from datetime import datetime
 import pandas as pd
 import yfinance as yf
 
-from app.config import SMCAnalyzer, TIMEFRAME_CONFIG
-from app.strategy import format_ts, generate_trading_plan_and_stats
+from app.config import SMCAnalyzer, TIMEFRAME_CONFIG, aggregate_4h_ohlc
+from app.strategy import generate_trading_plan_and_stats, serialize_smc_analysis
 
 # 标普 500 前 100 大高流动性核心权重股池
 SP500_POOL = [
@@ -34,7 +34,7 @@ def get_cached_scan():
 
 
 def _normalize_single_df(raw_df: pd.DataFrame, interval: str):
-    """清洗单个标的 OHLC DataFrame 并按需合成为 4H K线"""
+    """清洗单个标的 OHLCV DataFrame 并复用统一的 4H 合成逻辑"""
     if raw_df is None or raw_df.empty:
         return None
 
@@ -47,21 +47,13 @@ def _normalize_single_df(raw_df: pd.DataFrame, interval: str):
     if not all(col in df.columns for col in needed):
         return None
 
-    df = df[needed].dropna()
+    keep = needed + (["volume"] if "volume" in df.columns else [])
+    df = df[keep].dropna(subset=needed)
     if len(df) < 25:
         return None
 
     if interval.lower() == "4h":
-        df["trade_date"] = df.index.date
-        df["bar_group"] = df.groupby("trade_date").cumcount() // 4
-        df_4h = df.groupby(["trade_date", "bar_group"]).agg(
-            timestamp=("open", lambda x: x.index[0]),
-            open=("open", "first"),
-            high=("high", "max"),
-            low=("low", "min"),
-            close=("close", "last"),
-        )
-        df = df_4h.set_index("timestamp")[needed]
+        df = aggregate_4h_ohlc(df)
 
     return df if len(df) >= 20 else None
 
@@ -73,7 +65,7 @@ def _fetch_batch_ohlc(symbols: list, period: str, interval: str, chunk_size: int
     errors = []
 
     for i in range(0, len(symbols), chunk_size):
-        chunk = symbols[i: i + chunk_size]
+        chunk = symbols[i : i + chunk_size]
         try:
             with _YF_LOCK:
                 raw = yf.download(
@@ -126,82 +118,25 @@ def _fetch_batch_ohlc(symbols: list, period: str, interval: str, chunk_size: int
 
 
 def _analyze_df(symbol: str, df_ohlc: pd.DataFrame, interval: str, swing_len: int, fvg_threshold: float):
-    """对单只标的 DataFrame 执行 SMC 分析并提取主推计划指标"""
+    """对单只标的 DataFrame 执行 SMC 分析并提取主推计划指标（复用统一序列化与计划逻辑）"""
     analyzer = SMCAnalyzer(df=df_ohlc, swing_length=swing_len, fvg_min_size_pct=fvg_threshold)
     analyzer.run_analysis()
 
-    is_daily = interval in ("1d", "1wk")
-    candles = []
-    for idx, row in analyzer.df.iterrows():
-        candles.append({
-            "index": int(idx),
-            "time": format_ts(analyzer.timestamps[idx], is_daily),
-            "open": round(float(row["open"]), 4),
-            "high": round(float(row["high"]), 4),
-            "low": round(float(row["low"]), 4),
-            "close": round(float(row["close"]), 4),
-        })
-
+    candles, swings, structures, fvgs, order_blocks, liquidity_levels, sweeps = serialize_smc_analysis(analyzer, interval)
     if len(candles) < 20:
         return None
 
-    swings = [
-        {
-            "index": int(s.index),
-            "time": format_ts(s.timestamp, is_daily),
-            "price": round(float(s.price), 4),
-            "type": s.type,
-            "broken": bool(s.broken),
-        }
-        for s in analyzer.swings
-    ]
-
-    structures = [
-        {
-            "index": int(st.index),
-            "swing_index": int(st.swing_index),
-            "time": format_ts(st.timestamp, is_daily),
-            "type": st.type,
-            "direction": st.direction,
-            "broken_price": round(float(st.broken_price), 4),
-        }
-        for st in analyzer.structures
-    ]
-
-    last_bar_idx = len(candles) - 1
-    fvgs = []
-    for f in analyzer.fvgs:
-        fvg_end = (
-            f.inverted_index
-            if f.is_inverted
-            else (f.mitigated_index if f.mitigated else last_bar_idx)
-        )
-        ifvg_end = (
-            (f.ifvg_mitigated_index if f.ifvg_mitigated else last_bar_idx)
-            if f.is_inverted
-            else None
-        )
-        fvgs.append({
-            "id": int(f.id),
-            "created_index": int(f.created_index),
-            "time": format_ts(f.timestamp, is_daily),
-            "direction": f.direction,
-            "top": round(float(f.top), 4),
-            "bottom": round(float(f.bottom), 4),
-            "mid": round(float((f.top + f.bottom) / 2.0), 4),
-            "mitigated": bool(f.mitigated),
-            "mitigated_index": int(f.mitigated_index) if f.mitigated_index is not None else None,
-            "fvg_end_index": int(fvg_end) if fvg_end is not None else last_bar_idx,
-            "is_inverted": bool(f.is_inverted),
-            "inverted_index": int(f.inverted_index) if f.inverted_index is not None else None,
-            "inverted_time": format_ts(f.inverted_timestamp, is_daily) if f.inverted_timestamp else None,
-            "ifvg_direction": f.ifvg_direction,
-            "ifvg_mitigated": bool(f.ifvg_mitigated),
-            "ifvg_mitigated_index": int(f.ifvg_mitigated_index) if f.ifvg_mitigated_index is not None else None,
-            "ifvg_end_index": int(ifvg_end) if ifvg_end is not None else None,
-        })
-
-    plan_pack = generate_trading_plan_and_stats(analyzer, candles, swings, structures, fvgs)
+    plan_pack = generate_trading_plan_and_stats(
+        analyzer=analyzer,
+        candles=candles,
+        swings=swings,
+        structures=structures,
+        fvgs=fvgs,
+        order_blocks=order_blocks,
+        liquidity_levels=liquidity_levels,
+        sweeps=sweeps,
+        htf_context=None,
+    )
     primary = plan_pack.get("primary_plan")
     bt = plan_pack.get("backtest", {})
     if not primary:
@@ -228,8 +163,11 @@ def _analyze_df(symbol: str, df_ohlc: pd.DataFrame, interval: str, swing_len: in
         "price": round(latest_close, 2),
         "change_pct": round(change_pct, 2),
         "trend": analyzer.current_trend,
+        "market_bias": plan_pack.get("market_bias", analyzer.current_trend),
+        "zone": analyzer.dealing_range.get("zone") if analyzer.dealing_range else None,
         "side": primary["side"],
         "setup_source": primary["setup_source"],
+        "ob_confluence": bool(primary.get("ob_confluence", False)),
         "entry_low": round(entry_low, 2),
         "entry_high": round(entry_high, 2),
         "entry_opt": round(entry_opt, 2),
@@ -239,10 +177,10 @@ def _analyze_df(symbol: str, df_ohlc: pd.DataFrame, interval: str, swing_len: in
         "rr_ratio": primary["rr_ratio"],
         "risk_pct": primary["risk_pct"],
         "estimated_win_rate": primary["estimated_win_rate"],
-        "overall_wr_15": bt.get("overall_wr_15", 0.0),
-        "fvg_wr_15": bt.get("fvg_wr_15", 0.0),
-        "ifvg_wr_15": bt.get("ifvg_wr_15", 0.0),
-        "expectancy_r": bt.get("expectancy_r", 0.0),
+        "overall_wr_15": bt.get("overall_wr_15"),
+        "fvg_wr_15": bt.get("fvg_wr_15"),
+        "ifvg_wr_15": bt.get("ifvg_wr_15"),
+        "expectancy_r": bt.get("expectancy_r"),
         "total_samples": bt.get("total_samples", 0),
         "dist_pct": round(dist_pct, 2),
         "in_zone": in_zone,
@@ -258,7 +196,7 @@ def scan_sp500(
     swing_length: int = 4,
     min_fvg: float = -1.0,
 ) -> dict:
-    """批量拉取标普500高流动性权重股，筛选靠近入场区且胜率较高的 SMC 交易机会"""
+    """批量拉取标普500高流动性权重股，筛选靠近入场区且经真实样本验证的 SMC 交易机会"""
     t0 = time.time()
     interval = interval.strip().lower() if interval in TIMEFRAME_CONFIG else "4h"
     period, default_fvg = TIMEFRAME_CONFIG[interval]
@@ -283,7 +221,9 @@ def scan_sp500(
 
     filtered = []
     for item in all_items:
-        if item["estimated_win_rate"] < min_wr:
+        est_wr = item["estimated_win_rate"]
+        # 严格过滤：设置了最低胜率阈值时，不放行无真实样本的标的
+        if min_wr > 0 and (est_wr is None or est_wr < min_wr):
             continue
         if max_dist > 0 and item["dist_pct"] > max_dist:
             continue
@@ -292,8 +232,8 @@ def scan_sp500(
     filtered.sort(
         key=lambda x: (
             0 if x["in_zone"] else 1,
-            -x["estimated_win_rate"],
-            -x["expectancy_r"],
+            -(x["estimated_win_rate"] if x["estimated_win_rate"] is not None else -1.0),
+            -(x["expectancy_r"] if x["expectancy_r"] is not None else -99.0),
             x["dist_pct"],
         )
     )

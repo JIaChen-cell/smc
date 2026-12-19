@@ -12,7 +12,10 @@ from app.config import CHARTS_DIR, LAST_ANALYSIS_STATE, STATIC_DIR
 from app.paper_trading import PAPER_ENGINE, send_order_to_futu_simulate
 from app.quotes import fetch_realtime_quote, reset_futu_quote_ctx
 from app.scanner import get_cached_scan, scan_sp500
+from app.dca import run_dca_analysis
 from app.strategy import run_smc_payload
+
+_STATE_LOCK = threading.Lock()
 
 
 class SMCRequestHandler(BaseHTTPRequestHandler):
@@ -65,12 +68,17 @@ class SMCRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/analyze":
             qs = parse_qs(parsed.query)
-            symbol = qs.get("symbol", ["NVDA"])[0]
-            interval = qs.get("interval", ["4h"])[0]
-            swing_len = int(qs.get("swing_length", ["4"])[0])
-            min_fvg = float(qs.get("min_fvg", ["0.001"])[0])
+            symbol = qs.get("symbol", ["NVDA"])[0].strip().upper() or "NVDA"
+            interval = qs.get("interval", ["4h"])[0].strip() or "4h"
             try:
-                result = run_smc_payload(symbol, interval, swing_len, min_fvg)
+                swing_len = int(qs.get("swing_length", ["4"])[0])
+                min_fvg = float(qs.get("min_fvg", ["0.001"])[0])
+            except (TypeError, ValueError):
+                self._send_json({"ok": False, "error": "无效的查询参数：swing_length 需为整数，min_fvg 需为数字"}, 400)
+                return
+            try:
+                with _STATE_LOCK:
+                    result = run_smc_payload(symbol, interval, swing_len, min_fvg)
                 self._send_json(result, 200)
             except Exception as exc:
                 traceback.print_exc()
@@ -78,14 +86,15 @@ class SMCRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/save_png":
-            analyzer = LAST_ANALYSIS_STATE.get("analyzer")
-            if analyzer is None:
-                self._send_json({"ok": False, "error": "尚无已分析的数据可供导出"}, 400)
-                return
-            try:
+            with _STATE_LOCK:
+                analyzer = LAST_ANALYSIS_STATE.get("analyzer")
+                if analyzer is None:
+                    self._send_json({"ok": False, "error": "尚无已分析的数据可供导出"}, 400)
+                    return
                 symbol = LAST_ANALYSIS_STATE["symbol"]
                 interval = LAST_ANALYSIS_STATE["interval"]
                 data_label = LAST_ANALYSIS_STATE["data_label"]
+            try:
                 ts_str = pd.Timestamp.now().strftime("%Y%m%d_%H%M%S")
                 out_path = os.path.join(CHARTS_DIR, f"SMC_{symbol}_{interval}_{ts_str}.png")
 
@@ -114,12 +123,16 @@ class SMCRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "cached": False, "results": [], "matched_count": 0, "scanned_count": 0}, 200)
                 return
             try:
-                interval = qs.get("interval", ["4h"])[0]
+                interval = qs.get("interval", ["4h"])[0].strip() or "4h"
                 pool_size = int(qs.get("pool_size", ["30"])[0])
                 max_dist = float(qs.get("max_dist", ["3.0"])[0])
                 min_wr = float(qs.get("min_wr", ["50.0"])[0])
                 swing_len = int(qs.get("swing_length", ["4"])[0])
                 min_fvg = float(qs.get("min_fvg", ["-1"])[0])
+            except (TypeError, ValueError):
+                self._send_json({"ok": False, "error": "无效的扫描参数，请检查数值类型"}, 400)
+                return
+            try:
                 result = scan_sp500(
                     interval=interval,
                     pool_size=pool_size,
@@ -136,25 +149,55 @@ class SMCRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/quote":
             qs = parse_qs(parsed.query)
-            symbol = qs.get("symbol", [LAST_ANALYSIS_STATE.get("symbol", "NVDA")])[0].strip().upper() or "NVDA"
+            with _STATE_LOCK:
+                default_symbol = LAST_ANALYSIS_STATE.get("symbol", "NVDA")
+            symbol = qs.get("symbol", [default_symbol])[0].strip().upper() or "NVDA"
             quote = fetch_realtime_quote(symbol)
             if not quote:
                 self._send_json({"ok": False, "error": "暂未获取到实时报价"}, 503)
                 return
             price = quote["price"]
-            if LAST_ANALYSIS_STATE.get("symbol") == symbol:
-                LAST_ANALYSIS_STATE["latest_close"] = price
-                LAST_ANALYSIS_STATE["latest_high"] = max(LAST_ANALYSIS_STATE.get("latest_high", price), price)
-                if LAST_ANALYSIS_STATE.get("latest_low", 0.0) > 0:
-                    LAST_ANALYSIS_STATE["latest_low"] = min(LAST_ANALYSIS_STATE["latest_low"], price)
-                else:
-                    LAST_ANALYSIS_STATE["latest_low"] = price
+            with _STATE_LOCK:
+                if LAST_ANALYSIS_STATE.get("symbol") == symbol:
+                    LAST_ANALYSIS_STATE["latest_close"] = price
+                    LAST_ANALYSIS_STATE["latest_high"] = max(LAST_ANALYSIS_STATE.get("latest_high", price), price)
+                    if LAST_ANALYSIS_STATE.get("latest_low", 0.0) > 0:
+                        LAST_ANALYSIS_STATE["latest_low"] = min(LAST_ANALYSIS_STATE["latest_low"], price)
+                    else:
+                        LAST_ANALYSIS_STATE["latest_low"] = price
             PAPER_ENGINE.update_market_tick(symbol, price, price, price)
             self._send_json({
                 "ok": True,
                 **quote,
                 "paper_account": PAPER_ENGINE.get_summary(),
             }, 200)
+            return
+
+        if path == "/api/dca/analyze":
+            qs = parse_qs(parsed.query)
+            try:
+                budget = float(qs.get("budget", ["225"])[0])
+                qqqm_pct = float(qs.get("qqqm_pct", ["70"])[0])
+                years = int(qs.get("years", ["3"])[0])
+            except (TypeError, ValueError):
+                self._send_json({"ok": False, "error": "无效的定投参数，请检查数值格式"}, 400)
+                return
+            freq = qs.get("freq", ["monthly"])[0].strip() or "monthly"
+            fee_mode = qs.get("fee_mode", ["usmart_sg"])[0].strip() or "usmart_sg"
+            force_refresh = qs.get("refresh", ["0"])[0] == "1"
+            try:
+                result = run_dca_analysis(
+                    budget_usd=budget,
+                    qqqm_pct=qqqm_pct,
+                    freq=freq,
+                    years=years,
+                    fee_mode=fee_mode,
+                    force_refresh=force_refresh,
+                )
+                self._send_json(result, 200)
+            except Exception as exc:
+                traceback.print_exc()
+                self._send_json({"ok": False, "error": str(exc)}, 500)
             return
 
         self._send_json({"ok": False, "error": "Not Found"}, 404)
