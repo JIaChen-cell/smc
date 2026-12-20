@@ -30,6 +30,568 @@ const TIMEFRAME_DEFAULT_FVG = {
 const DEFAULT_WATCHLIST = ['NVDA', 'AAPL', 'TSLA', 'MSFT', 'META', 'AMD', 'QQQ', 'SPY'];
 const WATCHLIST_STORAGE_KEY = 'smc_quick_watchlist';
 
+const PREFLIGHT_ITEMS = [
+  {
+    id: 'macro_event',
+    title: '避开重大事件',
+    desc: '已确认持仓周期内没有财报、美联储决议（FOMC）、CPI/非农等可能带来跳空大波动的事件；如有财报，明确不重仓赌财报。'
+  },
+  {
+    id: 'open_30m',
+    title: '避开开盘前 30 分钟情绪期',
+    desc: '美股开盘前 6 根 5 分钟 K 线（或首 30 分钟）波动噪声大，不急着市价追单，只观察或按盘前既定计划挂突破单。'
+  }
+];
+
+function getPreflightKey(symbol) {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `smc_preflight_${y}-${m}-${d}_${String(symbol || 'NVDA').toUpperCase()}`;
+}
+
+function loadPreflightState(symbol) {
+  try {
+    const raw = localStorage.getItem(getPreflightKey(symbol));
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch (e) {
+    return {};
+  }
+}
+
+function savePreflightState(symbol, stateObj) {
+  try {
+    localStorage.setItem(getPreflightKey(symbol), JSON.stringify(stateObj));
+  } catch (e) {
+    // 忽略本地存储异常
+  }
+}
+
+function buildPlainSummary(di) {
+  if (!di || !di.consensus) return '';
+  const cs = di.consensus;
+  const plainParts = [];
+  const rsiOverbought = di.rsi.value >= 70;
+  const rsiOversold = di.rsi.value <= 30;
+  const emaTangled = di.ema.dir === 'NEUTRAL';
+  const volLow = di.volume.ratio < 0.8;
+  const volHigh = di.volume.ratio >= 1.3;
+  if (cs.net_score >= 25) {
+    plainParts.push(rsiOverbought ? '短期涨势偏强但 RSI 已过热，注意随时回调' : `短期上涨动能偏强${emaTangled ? '，但均线还在缠绕磨合' : ''}`);
+  } else if (cs.net_score <= -25) {
+    plainParts.push(rsiOversold ? '短期跌势偏强但 RSI 已超卖，谨防反弹' : `短期下跌动能偏强${emaTangled ? '，但均线还在缠绕磨合' : ''}`);
+  } else {
+    plainParts.push('多空指标分歧较大，趋势还没走明朗');
+  }
+  if (volLow) {
+    const warnExtra = (di.vp_diagnosis && di.vp_diagnosis.level === 'warning') ? '且价格已触及关键区，' : '';
+    plainParts.push(`${warnExtra}成交量仅 ${di.volume.ratio.toFixed(2)}x 缺大资金跟进，别盲目追${cs.net_score >= 0 ? '高' : '空'}，优先等回踩支撑或放量（>1.2x）再动手`);
+  } else if (volHigh) {
+    plainParts.push(`成交量放大至 ${di.volume.ratio.toFixed(2)}x 有资金配合，方向信号更扎实，但仍建议等回踩确认`);
+  } else {
+    plainParts.push(`量能常规（${di.volume.ratio.toFixed(2)}x），宜依托关键 FVG/结构位分批应对`);
+  }
+  const slTip = di.atr ? `，止损留 $${di.atr.sl_min.toFixed(2)}–$${di.atr.sl_max.toFixed(2)} 缓冲` : '';
+  return `${plainParts.join('；')}${slTip}。`;
+}
+
+function _wrapCanvasText(ctx, text, maxWidth) {
+  const chars = String(text || '').split('');
+  const lines = [];
+  let line = '';
+  for (const ch of chars) {
+    if (ch === '\n') {
+      lines.push(line);
+      line = '';
+      continue;
+    }
+    const test = line + ch;
+    if (ctx.measureText(test).width > maxWidth && line) {
+      lines.push(line);
+      line = ch;
+    } else {
+      line = test;
+    }
+  }
+  if (line) lines.push(line);
+  return lines;
+}
+
+function _roundRectPath(ctx, x, y, w, h, r) {
+  const rr = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + rr, y);
+  ctx.arcTo(x + w, y, x + w, y + h, rr);
+  ctx.arcTo(x + w, y + h, x, y + h, rr);
+  ctx.arcTo(x, y + h, x, y, rr);
+  ctx.arcTo(x, y, x + w, y, rr);
+  ctx.closePath();
+}
+
+function savePlanCardPng() {
+  const d = state.data;
+  if (!d || !d.trading_plan) return false;
+  const tp = d.trading_plan;
+  const di = d.direction_indicators;
+  const probs = tp.probabilities;
+  const bt = tp.backtest;
+  const plans = tp.plans || (tp.primary_plan ? [tp.primary_plan] : []);
+  const pf = loadPreflightState(d.symbol);
+
+  const fontSans = '-apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif';
+  const fontMono = '"JetBrains Mono", "Cascadia Mono", Consolas, monospace';
+
+  const W = 720;
+  const pad = 24;
+  const innerW = W - pad * 2;
+  const dpr = 2;
+
+  // 第一遍：测算总高度
+  const measureCanvas = document.createElement('canvas');
+  const mctx = measureCanvas.getContext('2d');
+
+  const drawOrMeasure = (ctx, draw) => {
+    let y = pad;
+    const fillBox = (bx, by, bw, bh, bg, border, r = 10) => {
+      if (!draw) return;
+      _roundRectPath(ctx, bx, by, bw, bh, r);
+      ctx.fillStyle = bg;
+      ctx.fill();
+      if (border) {
+        ctx.strokeStyle = border;
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
+    };
+
+    // 标题栏
+    if (draw) {
+      ctx.fillStyle = '#f8fafc';
+      ctx.font = `bold 20px ${fontSans}`;
+      ctx.textAlign = 'left';
+      ctx.fillText(`${d.symbol} · ${String(d.interval || '').toUpperCase()} SMC 交易计划`, pad, y + 22);
+
+      const chgSign = d.change_pct >= 0 ? '+' : '';
+      ctx.font = `bold 18px ${fontMono}`;
+      ctx.textAlign = 'right';
+      ctx.fillStyle = d.change_pct >= 0 ? '#34d399' : '#fb7185';
+      ctx.fillText(`$${Number(d.latest_close || 0).toFixed(2)} (${chgSign}${Number(d.change_pct || 0).toFixed(2)}%)`, W - pad, y + 22);
+
+      ctx.textAlign = 'left';
+      ctx.font = `11px ${fontSans}`;
+      ctx.fillStyle = '#94a3b8';
+      const trendMap = { BULLISH: '多头结构', BEARISH: '空头结构', NEUTRAL: '震荡中性' };
+      ctx.fillText(`结构: ${trendMap[d.current_trend] || d.current_trend} · ${d.quote_session || '--'} · ${d.quote_time || '--'}`, pad, y + 40);
+    }
+    y += 54;
+
+    // 1. 多空演变概率评估
+    const probH = 74;
+    fillBox(pad, y, innerW, probH, '#0f172a', '#1e293b', 12);
+    if (draw) {
+      ctx.font = `bold 13px ${fontSans}`;
+      ctx.fillStyle = '#e2e8f0';
+      ctx.fillText('多空演变概率评估', pad + 14, y + 22);
+      ctx.textAlign = 'right';
+      ctx.font = `11px ${fontMono}`;
+      ctx.fillStyle = '#94a3b8';
+      ctx.fillText(`多 ${probs.bullish}% · 震荡 ${probs.range}% · 空 ${probs.bearish}%`, W - pad - 14, y + 22);
+      ctx.textAlign = 'left';
+
+      const barX = pad + 14;
+      const barY = y + 32;
+      const barW = innerW - 28;
+      const b1 = barW * (probs.bullish / 100);
+      const b2 = barW * (probs.range / 100);
+      const b3 = Math.max(0, barW - b1 - b2);
+      ctx.fillStyle = '#10b981';
+      ctx.fillRect(barX, barY, b1, 8);
+      ctx.fillStyle = '#64748b';
+      ctx.fillRect(barX + b1, barY, b2, 8);
+      ctx.fillStyle = '#f43f5e';
+      ctx.fillRect(barX + b1 + b2, barY, b3, 8);
+
+      const chipW = (barW - 12) / 3;
+      const chips = [
+        [`看涨 ${probs.bullish}%`, '#052e23', '#065f46', '#6ee7b7'],
+        [`震荡 ${probs.range}%`, '#0f172a', '#334155', '#cbd5e1'],
+        [`看跌 ${probs.bearish}%`, '#3b0a18', '#9f1239', '#fda4af']
+      ];
+      chips.forEach(([txt, bg, bd, fg], i) => {
+        const cx = barX + i * (chipW + 6);
+        fillBox(cx, y + 46, chipW, 20, bg, bd, 6);
+        ctx.font = `bold 11px ${fontMono}`;
+        ctx.fillStyle = fg;
+        ctx.textAlign = 'center';
+        ctx.fillText(txt, cx + chipW / 2, y + 60);
+      });
+      ctx.textAlign = 'left';
+    }
+    y += probH + 12;
+
+    // 2. 动量与方向共振（六宫格 + ATR + 量价诊断 + 白话解读）
+    if (di && di.consensus) {
+      const cs = di.consensus;
+      const plainSummary = buildPlainSummary(di);
+      ctx.font = `11px ${fontSans}`;
+      const plainLines = _wrapCanvasText(ctx, `白话解读：${plainSummary}`, innerW - 44);
+      const vpLines = di.vp_diagnosis ? _wrapCanvasText(ctx, di.vp_diagnosis.detail, innerW - 44) : [];
+      const diagBoxH = (di.vp_diagnosis ? (24 + vpLines.length * 15 + 10) : 0) + plainLines.length * 15 + 14;
+      const momH = 38 + 2 * 50 + 6 + (di.atr ? 32 : 0) + diagBoxH + 18;
+      fillBox(pad, y, innerW, momH, '#0f172a', '#1e293b', 12);
+
+      if (draw) {
+        ctx.font = `bold 13px ${fontSans}`;
+        ctx.fillStyle = '#e2e8f0';
+        ctx.fillText(`动量与方向共振 (${cs.bull_votes}多 / ${cs.bear_votes}空 / ${cs.neutral_votes}平)`, pad + 14, y + 22);
+        const csColor = cs.net_score >= 20 ? '#6ee7b7' : (cs.net_score <= -20 ? '#fda4af' : '#fcd34d');
+        ctx.textAlign = 'right';
+        ctx.font = `bold 11px ${fontSans}`;
+        ctx.fillStyle = csColor;
+        ctx.fillText(cs.label, W - pad - 14, y + 22);
+        ctx.textAlign = 'left';
+
+        const dirClr = (dir) => dir === 'BULL' ? '#34d399' : (dir === 'BEAR' ? '#fb7185' : '#cbd5e1');
+        const cells = [
+          ['EMA 排列', di.ema.label, `20:${di.ema.ema20.toFixed(1)}`, dirClr(di.ema.dir)],
+          ['MACD', di.macd.label, `柱 ${di.macd.hist >= 0 ? '+' : ''}${di.macd.hist.toFixed(2)}`, dirClr(di.macd.dir)],
+          ['RSI (14)', di.rsi.value.toFixed(1), di.rsi.label, dirClr(di.rsi.dir)],
+          ['ADX (14)', di.adx.value.toFixed(1), di.adx.label, dirClr(di.adx.dir)],
+          ['ROC(10)动量', `${di.roc.value >= 0 ? '+' : ''}${di.roc.value.toFixed(2)}%`, di.roc.label, dirClr(di.roc.dir)],
+          ['量比 (Vol)', `${di.volume.ratio.toFixed(2)}x`, di.volume.label, di.volume.ratio >= 1.5 ? '#fcd34d' : '#e2e8f0']
+        ];
+        const cellW = (innerW - 28 - 12) / 3;
+        cells.forEach(([k, v, sub, clr], idx) => {
+          const r = Math.floor(idx / 3);
+          const c = idx % 3;
+          const cx = pad + 14 + c * (cellW + 6);
+          const cy = y + 34 + r * 50;
+          fillBox(cx, cy, cellW, 44, '#020617', '#1e293b', 7);
+          ctx.font = `10px ${fontSans}`;
+          ctx.fillStyle = '#64748b';
+          ctx.fillText(k, cx + 8, cy + 14);
+          ctx.font = `bold 12px ${fontMono}`;
+          ctx.fillStyle = clr;
+          ctx.fillText(v, cx + 8, cy + 29);
+          ctx.font = `9px ${fontSans}`;
+          ctx.fillStyle = '#64748b';
+          ctx.fillText(sub, cx + 8, cy + 40);
+        });
+      }
+
+      let innerY = y + 38 + 2 * 50;
+      if (di.atr) {
+        if (draw) {
+          fillBox(pad + 14, innerY, innerW - 28, 26, '#020617', '#1e293b', 6);
+          ctx.font = `10px ${fontSans}`;
+          ctx.fillStyle = '#cbd5e1';
+          ctx.fillText(`ATR(14) $${di.atr.value.toFixed(2)} (${di.atr.pct.toFixed(2)}%)`, pad + 22, innerY + 17);
+          ctx.textAlign = 'right';
+          ctx.fillStyle = '#67e8f9';
+          ctx.fillText(`建议止损留 $${di.atr.sl_min.toFixed(2)}–$${di.atr.sl_max.toFixed(2)} (${di.atr.label})`, W - pad - 22, innerY + 17);
+          ctx.textAlign = 'left';
+        }
+        innerY += 32;
+      }
+
+      const diagPalette = {
+        bull: ['#052e23', '#065f46', '#a7f3d0'],
+        bear: ['#3b0a18', '#9f1239', '#fecdd3'],
+        warning: ['#2d1b06', '#92400e', '#fde68a'],
+        neutral: ['#0f172a', '#334155', '#cbd5e1']
+      };
+      const [dbg, dbd, dfg] = di.vp_diagnosis ? (diagPalette[di.vp_diagnosis.level] || diagPalette.neutral) : diagPalette.neutral;
+      if (draw) {
+        fillBox(pad + 14, innerY, innerW - 28, diagBoxH, dbg, dbd, 8);
+        let ty = innerY + 16;
+        if (di.vp_diagnosis) {
+          ctx.font = `bold 11px ${fontSans}`;
+          ctx.fillStyle = dfg;
+          ctx.fillText(di.vp_diagnosis.label, pad + 22, ty);
+          ty += 15;
+          ctx.font = `10px ${fontSans}`;
+          vpLines.forEach(ln => {
+            ctx.fillText(ln, pad + 22, ty);
+            ty += 15;
+          });
+          ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+          ctx.beginPath();
+          ctx.moveTo(pad + 22, ty - 5);
+          ctx.lineTo(W - pad - 22, ty - 5);
+          ctx.stroke();
+          ty += 9;
+        }
+        ctx.font = `10px ${fontSans}`;
+        ctx.fillStyle = dfg;
+        plainLines.forEach(ln => {
+          ctx.fillText(ln, pad + 22, ty);
+          ty += 15;
+        });
+      }
+      y += momH + 12;
+    }
+
+    // 3. 盘前过滤清单
+    ctx.font = `10px ${fontSans}`;
+    const pfWrapped = PREFLIGHT_ITEMS.map(it => {
+      const checked = Boolean(pf[it.id]);
+      const lines = _wrapCanvasText(ctx, `${checked ? '☑' : '☐'} ${it.title}：${it.desc}`, innerW - 44);
+      return { checked, lines };
+    });
+    const pfH = 34 + pfWrapped.reduce((s, it) => s + it.lines.length * 15 + 10, 0) + 6;
+    fillBox(pad, y, innerW, pfH, '#0f172a', '#1e293b', 12);
+    if (draw) {
+      const doneCount = PREFLIGHT_ITEMS.filter(it => pf[it.id]).length;
+      ctx.font = `bold 13px ${fontSans}`;
+      ctx.fillStyle = '#e2e8f0';
+      ctx.fillText('一、盘前过滤（开仓前必查）', pad + 14, y + 22);
+      ctx.textAlign = 'right';
+      ctx.font = `bold 11px ${fontMono}`;
+      ctx.fillStyle = doneCount === PREFLIGHT_ITEMS.length ? '#6ee7b7' : '#fcd34d';
+      ctx.fillText(`${doneCount}/${PREFLIGHT_ITEMS.length} ${doneCount === PREFLIGHT_ITEMS.length ? '已就绪' : '待勾选'}`, W - pad - 14, y + 22);
+      ctx.textAlign = 'left';
+
+      let py = y + 32;
+      pfWrapped.forEach(it => {
+        const boxH = it.lines.length * 15 + 6;
+        fillBox(pad + 14, py, innerW - 28, boxH, it.checked ? '#052e23' : '#020617', it.checked ? '#065f46' : '#1e293b', 6);
+        ctx.font = `10px ${fontSans}`;
+        ctx.fillStyle = it.checked ? '#a7f3d0' : '#cbd5e1';
+        it.lines.forEach((ln, li) => {
+          ctx.fillText(ln, pad + 22, py + 14 + li * 15);
+        });
+        py += boxH + 4;
+      });
+    }
+    y += pfH + 12;
+
+    // 4. 历史回测统计
+    const btH = 74;
+    fillBox(pad, y, innerW, btH, '#0f172a', '#1e293b', 12);
+    if (draw) {
+      const fmtWr = (v) => (v === null || v === undefined || Number.isNaN(Number(v))) ? '--' : `${Number(v).toFixed(1)}%`;
+      const fmtExp = (v) => (v === null || v === undefined || Number.isNaN(Number(v))) ? '--' : `${Number(v) >= 0 ? '+' : ''}${Number(v).toFixed(2)}R`;
+      ctx.font = `bold 13px ${fontSans}`;
+      ctx.fillStyle = '#e2e8f0';
+      ctx.fillText('同周期历史回测胜率统计', pad + 14, y + 22);
+      ctx.textAlign = 'right';
+      ctx.font = `bold 11px ${fontMono}`;
+      ctx.fillStyle = '#7dd3fc';
+      ctx.fillText(`期望值 ${fmtExp(bt.expectancy_r)} · 样本 ${bt.total_samples || 0}`, W - pad - 14, y + 22);
+      ctx.textAlign = 'left';
+      const cols = [
+        ['1:1.5R 综合胜率', fmtWr(bt.overall_wr_15), '#f8fafc'],
+        ['iFVG 反转胜率', fmtWr(bt.ifvg_wr_15), '#fbbf24'],
+        ['顺势 FVG 胜率', fmtWr(bt.fvg_wr_15), '#34d399']
+      ];
+      const cw = (innerW - 28 - 12) / 3;
+      cols.forEach(([lbl, val, clr], i) => {
+        const cx = pad + 14 + i * (cw + 6);
+        fillBox(cx, y + 32, cw, 34, '#020617', '#1e293b', 6);
+        ctx.textAlign = 'center';
+        ctx.font = `10px ${fontSans}`;
+        ctx.fillStyle = '#94a3b8';
+        ctx.fillText(lbl, cx + cw / 2, y + 45);
+        ctx.font = `bold 13px ${fontMono}`;
+        ctx.fillStyle = clr;
+        ctx.fillText(val, cx + cw / 2, y + 61);
+      });
+      ctx.textAlign = 'left';
+    }
+    y += btH + 12;
+
+    // 5. 交易计划卡片
+    plans.forEach(plan => {
+      const isLong = plan.side === 'LONG';
+      ctx.font = `10px ${fontSans}`;
+      const trigLines = _wrapCanvasText(ctx, `触发条件：${plan.trigger_condition || '--'}`, innerW - 44);
+      const pH = 128 + trigLines.length * 15;
+      fillBox(pad, y, innerW, pH, '#0f172a', isLong ? '#0891b2' : '#9f1239', 12);
+      if (draw) {
+        ctx.font = `bold 13px ${fontSans}`;
+        ctx.fillStyle = '#f8fafc';
+        ctx.fillText(`${plan.tag} · ${plan.title}`, pad + 14, y + 22);
+        ctx.textAlign = 'right';
+        ctx.font = `bold 11px ${fontMono}`;
+        ctx.fillStyle = isLong ? '#6ee7b7' : '#fda4af';
+        ctx.fillText(`${isLong ? '做多 LONG' : '做空 SHORT'} · 盈亏比 1:${plan.rr_ratio}`, W - pad - 14, y + 22);
+        ctx.textAlign = 'left';
+
+        ctx.font = `10px ${fontSans}`;
+        ctx.fillStyle = '#94a3b8';
+        ctx.fillText(`依托：${plan.setup_source} · 仓位上限 ≤ ${plan.suggested_pos_pct}% · 权重 ${plan.probability_weight}%`, pad + 14, y + 38);
+
+        const gw = (innerW - 28 - 8) / 2;
+        const boxes = [
+          ['建议入场区间', `$${plan.entry_low.toFixed(2)} - $${plan.entry_high.toFixed(2)} (挂 $${plan.entry_optimal.toFixed(2)})`, '#083344', '#06b6d4', '#cffafe'],
+          ['止损防守位 SL', `$${plan.stop_loss.toFixed(2)} (-${plan.risk_pct}%)`, '#3b0a18', '#f43f5e', '#fecdd3'],
+          ['第一止盈 TP1', `$${plan.tp1.toFixed(2)} (减仓50%推保本)`, '#052e23', '#10b981', '#a7f3d0'],
+          ['目标 TP2 / TP3', `$${plan.tp2.toFixed(2)} / $${plan.tp3.toFixed(2)}`, '#052e23', '#34d399', '#6ee7b7']
+        ];
+        boxes.forEach(([lbl, val, bg, bd, fg], i) => {
+          const r = Math.floor(i / 2);
+          const c = i % 2;
+          const bx = pad + 14 + c * (gw + 8);
+          const by = y + 48 + r * 36;
+          fillBox(bx, by, gw, 31, bg, bd, 6);
+          ctx.font = `9px ${fontSans}`;
+          ctx.fillStyle = '#cbd5e1';
+          ctx.fillText(lbl, bx + 8, by + 12);
+          ctx.font = `bold 11px ${fontMono}`;
+          ctx.fillStyle = fg;
+          ctx.fillText(val, bx + 8, by + 25);
+        });
+
+        let ty = y + 126;
+        ctx.font = `10px ${fontSans}`;
+        ctx.fillStyle = '#fde68a';
+        trigLines.forEach(ln => {
+          ctx.fillText(ln, pad + 14, ty);
+          ty += 15;
+        });
+      }
+      y += pH + 10;
+    });
+
+    // 底部声明
+    if (draw) {
+      ctx.font = `10px ${fontSans}`;
+      ctx.fillStyle = '#64748b';
+      ctx.textAlign = 'center';
+      ctx.fillText('以上模型基于 SMC 结构与历史样本量化测算，不构成投资建议，请严格执行止损。', W / 2, y + 12);
+      ctx.textAlign = 'left';
+    }
+    y += 24;
+    return y;
+  };
+
+  const totalH = drawOrMeasure(mctx, false);
+  const canvas = document.createElement('canvas');
+  canvas.width = W * dpr;
+  canvas.height = totalH * dpr;
+  const ctx = canvas.getContext('2d');
+  ctx.scale(dpr, dpr);
+  ctx.fillStyle = '#020617';
+  ctx.fillRect(0, 0, W, totalH);
+  drawOrMeasure(ctx, true);
+
+  const now = new Date();
+  const stamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}_${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}`;
+  const filename = `SMC_${d.symbol}_${d.interval}_PLAN_${stamp}.png`;
+  const link = document.createElement('a');
+  link.download = filename;
+  link.href = canvas.toDataURL('image/png');
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  return filename;
+}
+
+function buildAiPrompt() {
+  const d = state.data;
+  if (!d || !d.trading_plan) return '';
+  const tp = d.trading_plan;
+  const di = d.direction_indicators || {};
+  const cs = di.consensus || {};
+  const probs = tp.probabilities || {};
+  const bt = tp.backtest || {};
+  const plans = tp.plans || (tp.primary_plan ? [tp.primary_plan] : []);
+  const pf = loadPreflightState(d.symbol);
+  const trendMap = { BULLISH: '多头结构', BEARISH: '空头结构', NEUTRAL: '震荡中性' };
+  const htf = d.htf_context && d.htf_context.interval
+    ? `${d.htf_context.interval.toUpperCase()} ${trendMap[d.htf_context.trend] || d.htf_context.trend}`
+    : '未知';
+  const chgSign = d.change_pct >= 0 ? '+' : '';
+  const lines = [
+    `请作为冷静、重风控的美股交易复盘助手，帮我客观分析以下 SMC 交易计划（不要盲目看多或看空，重点检查止损宽度、量价矛盾和执行风险）：`,
+    ``,
+    `【标的概况】`,
+    `- 标的/周期：${d.symbol} (${String(d.interval || '').toUpperCase()})`,
+    `- 最新价：$${Number(d.latest_close || 0).toFixed(2)} (${chgSign}${Number(d.change_pct || 0).toFixed(2)}%) · ${d.quote_session || '--'}`,
+    `- 当前结构：${trendMap[d.current_trend] || d.current_trend} | 高周期：${htf}`,
+    `- 概率评估：看涨 ${probs.bullish ?? '--'}% · 震荡 ${probs.range ?? '--'}% · 看跌 ${probs.bearish ?? '--'}%`,
+  ];
+
+  if (cs.label) {
+    lines.push(``);
+    lines.push(`【动量与量价六宫格 (${cs.bull_votes}多 / ${cs.bear_votes}空 / ${cs.neutral_votes}平 · ${cs.label})】`);
+    if (di.ema) lines.push(`- EMA 排列：${di.ema.label} (EMA20: $${di.ema.ema20.toFixed(2)})`);
+    if (di.macd) lines.push(`- MACD：${di.macd.label} (柱 ${di.macd.hist >= 0 ? '+' : ''}${di.macd.hist.toFixed(2)})`);
+    if (di.rsi) lines.push(`- RSI(14)：${di.rsi.value.toFixed(1)} (${di.rsi.label})`);
+    if (di.adx) lines.push(`- ADX(14)：${di.adx.value.toFixed(1)} (${di.adx.label})`);
+    if (di.roc) lines.push(`- ROC(10)：${di.roc.value >= 0 ? '+' : ''}${di.roc.value.toFixed(2)}% (${di.roc.label})`);
+    if (di.volume) lines.push(`- 量比 (Vol)：${di.volume.ratio.toFixed(2)}x (${di.volume.label})`);
+    if (di.atr) lines.push(`- ATR(14)：$${di.atr.value.toFixed(2)} (${di.atr.pct.toFixed(2)}%，建议止损缓冲 $${di.atr.sl_min.toFixed(2)}–$${di.atr.sl_max.toFixed(2)})`);
+    if (di.vp_diagnosis) lines.push(`- 量价位置诊断：${di.vp_diagnosis.label} — ${di.vp_diagnosis.detail}`);
+  }
+
+  lines.push(``);
+  lines.push(`【盘前过滤勾选状态】`);
+  PREFLIGHT_ITEMS.forEach(it => {
+    lines.push(`- [${pf[it.id] ? 'x' : ' '}] ${it.title}`);
+  });
+
+  lines.push(``);
+  lines.push(`【历史回测统计】`);
+  lines.push(`- 全量 (${bt.total_samples || 0}笔)：1:1.5R 胜率 ${bt.overall_wr_15 ?? '--'}% | iFVG ${bt.ifvg_wr_15 ?? '--'}% | FVG ${bt.fvg_wr_15 ?? '--'}% | 期望 ${bt.expectancy_r ?? '--'}R`);
+  if (bt.trend_filtered_samples > 0) {
+    lines.push(`- 顺势过滤 (${bt.trend_filtered_samples}笔 · ${bt.atr_sl_mult ?? 0.9}x ATR止损)：1:1.5R 胜率 ${bt.trend_filtered_wr_15 ?? '--'}% | 期望 ${bt.trend_filtered_expectancy_r ?? '--'}R`);
+  }
+
+  lines.push(``);
+  lines.push(`【候选交易计划】`);
+  plans.forEach(p => {
+    const slDist = Math.abs(Number(p.entry_optimal) - Number(p.stop_loss));
+    const atrRatio = (di.atr && di.atr.value > 0) ? ` (约 ${(slDist / di.atr.value).toFixed(2)}x ATR)` : '';
+    lines.push(`- ${p.tag} | ${p.side === 'LONG' ? '做多' : '做空'} | ${p.title} (权重 ${p.probability_weight}%, 盈亏比 1:${p.rr_ratio})`);
+    lines.push(`  入场 $${p.entry_low.toFixed(2)}–$${p.entry_high.toFixed(2)} (中轴 $${p.entry_optimal.toFixed(2)}) | 止损 $${p.stop_loss.toFixed(2)} (距离 $${slDist.toFixed(2)}${atrRatio}) | TP1 $${p.tp1.toFixed(2)} / TP2 $${p.tp2.toFixed(2)} / TP3 $${p.tp3.toFixed(2)}`);
+    lines.push(`  触发条件：${p.trigger_condition || '--'}`);
+  });
+
+  lines.push(``);
+  lines.push(`请用简短直白的大白话回答：1) 当前最该盯的关键位置与量价风险；2) 各计划止损宽度是否容易被扫；3) 最稳妥的操作姿态（等回踩/等突破/观望）。`);
+  return lines.join('\n');
+}
+
+async function copyTextSafe(text) {
+  if (navigator.clipboard && window.isSecureContext) {
+    await navigator.clipboard.writeText(text);
+    return true;
+  }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.style.position = 'fixed';
+  ta.style.left = '-9999px';
+  document.body.appendChild(ta);
+  ta.focus();
+  ta.select();
+  const ok = document.execCommand('copy');
+  document.body.removeChild(ta);
+  return ok;
+}
+
+async function copyAiAnalysisPrompt(alsoSaveImages = false) {
+  const prompt = buildAiPrompt();
+  if (!prompt) {
+    showToast('当前暂无分析数据，请先加载股票行情', 'warning');
+    return;
+  }
+  try {
+    const ok = await copyTextSafe(prompt);
+    if (alsoSaveImages) {
+      await saveHighResPng();
+      showToast(ok ? 'AI 分析指令已复制，且图表与计划长图已保存，直接粘贴发送给 AI 即可！' : '双图已保存，但剪贴板复制失败，请手动允许剪贴板权限', ok ? 'success' : 'warning');
+    } else {
+      showToast(ok ? '已复制完整 AI 分析指令！直接粘贴到 Gemini / ChatGPT 即可分析' : '复制失败，请检查浏览器剪贴板权限', ok ? 'success' : 'warning');
+    }
+  } catch (err) {
+    showToast(`复制失败: ${err.message}`, 'error');
+  }
+}
+
 function loadWatchlist() {
   try {
     const raw = localStorage.getItem(WATCHLIST_STORAGE_KEY);
@@ -185,16 +747,29 @@ async function fetchAnalysis() {
 }
 
 async function saveHighResPng() {
+  let planFile = false;
+  try {
+    planFile = savePlanCardPng();
+  } catch (err) {
+    console.warn('交易计划图生成失败:', err);
+  }
   try {
     const resp = await fetch('/api/save_png');
     const json = await resp.json();
     if (json.ok) {
-      showToast(`高清图表已保存至: ${json.path}`, 'success');
+      const extra = planFile ? `；右侧交易计划图已下载为 ${planFile}` : '';
+      showToast(`高清图表已保存至: ${json.path}${extra}`, 'success');
+    } else if (planFile) {
+      showToast(`左侧图表保存失败(${json.error})，但右侧交易计划图已下载: ${planFile}`, 'warning');
     } else {
       showToast(`保存失败: ${json.error}`, 'error');
     }
   } catch (err) {
-    showToast(`保存失败: ${err.message}`, 'error');
+    if (planFile) {
+      showToast(`左侧图表保存异常(${err.message})，但右侧交易计划图已下载: ${planFile}`, 'warning');
+    } else {
+      showToast(`保存失败: ${err.message}`, 'error');
+    }
   }
 }
 
@@ -329,6 +904,8 @@ function renderSidePanel() {
         const htfNote = htfTrend ? `高周期 ${htfTf} 仍处 ${htfTrend === 'BULLISH' ? '多头' : (htfTrend === 'BEARISH' ? '空头' : '震荡')}` : '结构与缺口分布相反';
         conflictBanner = `<div class="px-2 py-1.5 rounded-lg bg-amber-950/35 border border-amber-500/35 text-[10px] text-amber-200 leading-snug">⚠️ 周期/方向分歧：本周期动量${momTxt}，但 ${htfNote}，Plan A 仍偏${planTxt}——建议等小周期确认或轻仓应对。</div>`;
       }
+      const plainSummary = buildPlainSummary(di);
+
       momentumCardHtml = `
       <div class="p-3 rounded-xl bg-slate-950/90 border border-slate-800 space-y-2">
         <div class="flex items-center justify-between gap-2">
@@ -340,37 +917,59 @@ function renderSidePanel() {
           <div style="width: ${barPct}%" class="h-full transition-all ${cs.net_score >= 20 ? 'bg-emerald-500' : (cs.net_score <= -20 ? 'bg-rose-500' : 'bg-amber-500')}"></div>
         </div>
         <div class="grid grid-cols-3 gap-1.5 text-[11px] font-mono-num">
-          <div class="p-1.5 rounded-lg bg-slate-900 border border-slate-800">
+          <div class="p-1.5 rounded-lg bg-slate-900 border border-slate-800" title="看短中长期均线是否朝同一方向发散；纠缠代表趋势还在磨合">
             <div class="text-[10px] text-slate-500 font-sans">EMA 排列</div>
             <div class="font-bold ${dirColor(di.ema.dir)}">${di.ema.label}</div>
             <div class="text-[9px] text-slate-500">20:${di.ema.ema20.toFixed(1)}</div>
           </div>
-          <div class="p-1.5 rounded-lg bg-slate-900 border border-slate-800">
+          <div class="p-1.5 rounded-lg bg-slate-900 border border-slate-800" title="判断多空动能是否在加速；多头扩说明上涨力量仍在增强">
             <div class="text-[10px] text-slate-500 font-sans">MACD</div>
             <div class="font-bold ${dirColor(di.macd.dir)}">${di.macd.label}</div>
             <div class="text-[9px] text-slate-500">柱 ${histSign}${di.macd.hist.toFixed(2)}</div>
           </div>
-          <div class="p-1.5 rounded-lg bg-slate-900 border border-slate-800">
+          <div class="p-1.5 rounded-lg bg-slate-900 border border-slate-800" title="0-100冷暖表：>70偏热易回调，<30偏冷易反弹">
             <div class="text-[10px] text-slate-500 font-sans">RSI (14)</div>
             <div class="font-bold ${dirColor(di.rsi.dir)}">${di.rsi.value.toFixed(1)}</div>
             <div class="text-[9px] text-slate-500 font-sans">${di.rsi.label}</div>
           </div>
-          <div class="p-1.5 rounded-lg bg-slate-900 border border-slate-800">
+          <div class="p-1.5 rounded-lg bg-slate-900 border border-slate-800" title="只看趋势强弱：>25说明走势有力度，<20偏震荡">
             <div class="text-[10px] text-slate-500 font-sans">ADX (14)</div>
             <div class="font-bold ${dirColor(di.adx.dir)}">${di.adx.value.toFixed(1)}</div>
             <div class="text-[9px] text-slate-500 font-sans">${di.adx.label}</div>
           </div>
-          <div class="p-1.5 rounded-lg bg-slate-900 border border-slate-800">
+          <div class="p-1.5 rounded-lg bg-slate-900 border border-slate-800" title="相比10根K线前的涨跌幅，反映短期冲刺速度">
             <div class="text-[10px] text-slate-500 font-sans">ROC(10)动量</div>
             <div class="font-bold ${dirColor(di.roc.dir)}">${rocSign}${di.roc.value.toFixed(2)}%</div>
             <div class="text-[9px] text-slate-500 font-sans">${di.roc.label}</div>
           </div>
-          <div class="p-1.5 rounded-lg bg-slate-900 border border-slate-800">
+          <div class="p-1.5 rounded-lg bg-slate-900 border border-slate-800" title="当前成交量相对均值倍数：<0.8x缩量观望，>1.3x资金跟进">
             <div class="text-[10px] text-slate-500 font-sans">量比 (Vol)</div>
             <div class="font-bold ${di.volume.ratio >= 1.5 ? 'text-amber-300' : 'text-slate-200'}">${di.volume.ratio.toFixed(2)}x</div>
             <div class="text-[9px] text-slate-500 font-sans">${di.volume.label}</div>
           </div>
         </div>
+        ${di.atr ? `
+        <div class="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg bg-slate-900/90 border border-slate-800 text-[10px] font-mono-num">
+          <span class="text-slate-400 font-sans">ATR(14) <strong class="text-slate-200 font-mono-num">$${di.atr.value.toFixed(2)}</strong> (${di.atr.pct.toFixed(2)}%)</span>
+          <span class="text-slate-400 font-sans">建议止损留 <strong class="text-cyan-300 font-mono-num">$${di.atr.sl_min.toFixed(2)}–$${di.atr.sl_max.toFixed(2)}</strong> (${di.atr.label})</span>
+        </div>` : ''}
+        ${di.vp_diagnosis ? (() => {
+          const vpStyles = {
+            bull: 'bg-emerald-950/35 border-emerald-500/35 text-emerald-200',
+            bear: 'bg-rose-950/35 border-rose-500/35 text-rose-200',
+            warning: 'bg-amber-950/35 border-amber-500/35 text-amber-200',
+            neutral: 'bg-slate-900/80 border-slate-700/70 text-slate-300',
+          };
+          return `
+        <div class="px-2 py-1.5 rounded-lg border text-[10px] leading-snug ${vpStyles[di.vp_diagnosis.level] || vpStyles.neutral}">
+          <div class="font-semibold">${di.vp_diagnosis.label}</div>
+          <div class="opacity-85 mt-0.5">${di.vp_diagnosis.detail}</div>
+          <div class="mt-1.5 pt-1.5 border-t border-white/10 opacity-95 leading-relaxed"><span class="font-semibold">白话解读：</span>${plainSummary}</div>
+        </div>`;
+        })() : `
+        <div class="px-2 py-1.5 rounded-lg border text-[10px] leading-relaxed bg-slate-900/80 border-slate-700/70 text-slate-300">
+          <span class="font-semibold">白话解读：</span>${plainSummary}
+        </div>`}
         ${conflictBanner}
       </div>`;
     }
@@ -515,6 +1114,17 @@ function renderSidePanel() {
     }).join('');
 
     container.innerHTML = `
+      <div class="grid grid-cols-2 gap-2">
+        <button id="btnCopyAiPrompt" type="button"
+                class="py-1.5 px-2.5 rounded-xl bg-indigo-600/90 hover:bg-indigo-500 text-white text-[11px] font-semibold border border-indigo-400/40 transition flex items-center justify-center gap-1 cursor-pointer">
+          <span>📋 复制 AI 分析指令</span>
+        </button>
+        <button id="btnPushAiWithImgs" type="button"
+                class="py-1.5 px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-cyan-200 text-[11px] font-semibold border border-cyan-500/35 transition flex items-center justify-center gap-1 cursor-pointer">
+          <span>🖼️ 复制指令 + 保存双图</span>
+        </button>
+      </div>
+
       <div class="p-3 rounded-xl bg-slate-950/90 border border-slate-800 space-y-2">
         <div class="flex items-center justify-between text-xs gap-2">
           <span class="font-semibold text-slate-200 flex items-center gap-1.5">
@@ -536,6 +1146,34 @@ function renderSidePanel() {
       </div>
 
       ${momentumCardHtml}
+
+      ${(() => {
+        const pf = loadPreflightState(d.symbol);
+        const doneCount = PREFLIGHT_ITEMS.filter(it => pf[it.id]).length;
+        const allDone = doneCount === PREFLIGHT_ITEMS.length;
+        const badgeCls = allDone
+          ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+          : 'bg-amber-500/15 text-amber-300 border-amber-500/35';
+        const itemsHtml = PREFLIGHT_ITEMS.map(it => {
+          const checked = Boolean(pf[it.id]);
+          return `
+            <label class="flex items-start gap-2 p-2 rounded-lg border cursor-pointer transition ${checked ? 'bg-emerald-950/25 border-emerald-500/35 text-emerald-100' : 'bg-slate-900/90 border-slate-800 hover:border-slate-700 text-slate-300'}">
+              <input type="checkbox" data-pf-id="${it.id}" ${checked ? 'checked' : ''} class="preflight-chk mt-0.5 accent-emerald-500 cursor-pointer shrink-0" />
+              <span class="text-[11px] leading-snug">
+                <strong class="font-semibold ${checked ? 'text-emerald-300 line-through opacity-85' : 'text-slate-100'}">${it.title}：</strong>
+                <span class="${checked ? 'opacity-75' : 'text-slate-400'}">${it.desc}</span>
+              </span>
+            </label>`;
+        }).join('');
+        return `
+      <div class="p-3 rounded-xl bg-slate-950/90 border border-slate-800 space-y-2">
+        <div class="flex items-center justify-between gap-2">
+          <span class="text-xs font-semibold text-slate-200">一、盘前过滤（开仓前必查）</span>
+          <span class="px-2 py-0.5 rounded-full text-[10px] font-bold border font-mono-num ${badgeCls}">${allDone ? `${doneCount}/${PREFLIGHT_ITEMS.length} 已就绪` : `${doneCount}/${PREFLIGHT_ITEMS.length} 待勾选`}</span>
+        </div>
+        <div class="space-y-1.5">${itemsHtml}</div>
+      </div>`;
+      })()}
 
       <div class="p-3 rounded-xl bg-slate-950/90 border border-slate-800 space-y-2">
         <div class="flex items-center justify-between">
@@ -562,6 +1200,11 @@ function renderSidePanel() {
           <span>${sampleNote}</span>
           <span class="font-mono-num">1:2R 胜率: ${fmtWr(bt.overall_wr_20)}</span>
         </div>
+        ${bt.trend_filtered_samples > 0 ? `
+        <div class="flex items-center justify-between text-[10px] px-2 py-1 rounded bg-slate-900/80 border border-slate-800/80 text-slate-400 font-mono-num">
+          <span class="font-sans">顺势过滤 (${bt.trend_filtered_samples}笔 · ${bt.atr_sl_mult ?? 0.9}x ATR止损)</span>
+          <span>胜率 <strong class="text-cyan-300">${fmtWr(bt.trend_filtered_wr_15)}</strong> · 期望 <strong class="text-emerald-300">${fmtExp(bt.trend_filtered_expectancy_r)}</strong></span>
+        </div>` : ''}
       </div>
 
       ${planCardsHtml}
@@ -570,6 +1213,20 @@ function renderSidePanel() {
         * 以上模型基于 SMC 结构与历史样本量化测算，不构成投资建议，请严格执行止损。
       </div>
     `;
+
+    const btnAiCopy = document.getElementById('btnCopyAiPrompt');
+    if (btnAiCopy) btnAiCopy.addEventListener('click', () => copyAiAnalysisPrompt(false));
+    const btnAiImgs = document.getElementById('btnPushAiWithImgs');
+    if (btnAiImgs) btnAiImgs.addEventListener('click', () => copyAiAnalysisPrompt(true));
+
+    container.querySelectorAll('.preflight-chk').forEach(chk => {
+      chk.addEventListener('change', () => {
+        const pf = loadPreflightState(d.symbol);
+        pf[chk.dataset.pfId] = chk.checked;
+        savePreflightState(d.symbol, pf);
+        renderSidePanel();
+      });
+    });
 
     container.querySelectorAll('.plan-card').forEach(cardEl => {
       cardEl.addEventListener('click', (e) => {

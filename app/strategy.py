@@ -65,6 +65,22 @@ def _shrink_win_rate(wins: int, samples: int, prior_wr: float = 50.0, prior_k: f
     return round((wins + prior_k * (prior_wr / 100.0)) / (samples + prior_k) * 100.0, 1)
 
 
+def _is_trend_aligned(candles: list, bar_idx: int, direction: str) -> bool:
+    """无未来函数判断信号出现时刻是否顺应 EMA20/EMA50 趋势方向"""
+    if bar_idx < 10:
+        return True
+    closes = [float(c["close"]) for c in candles[: bar_idx + 1]]
+    if len(closes) >= 20:
+        import pandas as pd
+        ema20 = float(pd.Series(closes).ewm(span=20, adjust=False).mean().iloc[-1])
+        ema50 = float(pd.Series(closes).ewm(span=50, adjust=False).mean().iloc[-1])
+        cur_c = closes[-1]
+        if direction == "BULLISH":
+            return (ema20 >= ema50) or (cur_c >= ema20)
+        return (ema20 <= ema50) or (cur_c <= ema20)
+    return True
+
+
 def _simulate_zone_trade(
     candles: list,
     start_bar: int,
@@ -85,7 +101,7 @@ def _simulate_zone_trade(
     e_low = min(top, bottom)
     e_high = max(top, bottom)
     entry_price = (e_low + e_high) / 2.0
-    pad = max((e_high - e_low) * 0.55, atr * 0.55)
+    pad = max((e_high - e_low) * 0.55, atr * 0.90)
 
     if direction == "BULLISH":
         sl = e_low - pad
@@ -347,12 +363,14 @@ def generate_trading_plan_and_stats(
         fvg_atr = _local_atr(candles, f["created_index"], window=14)
         res_fvg = _simulate_zone_trade(candles, f["created_index"], f["direction"], f["top"], f["bottom"], fvg_atr)
         if res_fvg["entered"] and res_fvg["r_res"] is not None:
+            res_fvg["trend_aligned"] = _is_trend_aligned(candles, f["created_index"], f["direction"])
             fvg_trades.append(res_fvg)
 
         if f["is_inverted"] and f["inverted_index"] is not None and f["ifvg_direction"]:
             ifvg_atr = _local_atr(candles, f["inverted_index"], window=14)
             res_ifvg = _simulate_zone_trade(candles, f["inverted_index"], f["ifvg_direction"], f["top"], f["bottom"], ifvg_atr)
             if res_ifvg["entered"] and res_ifvg["r_res"] is not None:
+                res_ifvg["trend_aligned"] = _is_trend_aligned(candles, f["inverted_index"], f["ifvg_direction"])
                 ifvg_trades.append(res_ifvg)
 
     all_trades = fvg_trades + ifvg_trades
@@ -363,6 +381,12 @@ def generate_trading_plan_and_stats(
     all_wins_20 = sum(1 for t in all_trades if t["win_20"])
     fvg_wins_15 = sum(1 for t in fvg_trades if t["win_15"])
     ifvg_wins_15 = sum(1 for t in ifvg_trades if t["win_15"])
+
+    trend_trades = [t for t in all_trades if t.get("trend_aligned")]
+    trend_filtered_samples = len(trend_trades)
+    trend_filtered_wins_15 = sum(1 for t in trend_trades if t["win_15"])
+    trend_filtered_wr_15 = round(trend_filtered_wins_15 / trend_filtered_samples * 100.0, 1) if trend_filtered_samples > 0 else None
+    trend_filtered_expectancy_r = round(float(np.mean([t["r_res"] for t in trend_trades])), 2) if trend_filtered_samples > 0 else None
 
     overall_wr_15 = round(all_wins_15 / total_samples * 100.0, 1) if total_samples > 0 else None
     overall_wr_20 = round(all_wins_20 / total_samples * 100.0, 1) if total_samples > 0 else None
@@ -495,8 +519,8 @@ def generate_trading_plan_and_stats(
         e_high = max(entry_low, entry_high)
         e_opt = (e_low + e_high) / 2.0
 
-        # 结构化止损：优先锚定入场区外最近未破 Swing Low/High + 0.25*ATR 缓冲（过远则回退 ATR）
-        atr_sl_pad = max((e_high - e_low) * 0.55, atr * 0.55)
+        # 结构化止损：至少预留 1.0*ATR 缓冲，并锚定入场区外最近未破 Swing Low/High（过远则回退 1.0*ATR）
+        atr_sl_pad = max((e_high - e_low) * 0.55, atr * 1.0)
         if side == "LONG":
             default_sl = e_low - atr_sl_pad
             struct_lows = [p for p in unbroken_lows if p < e_low and (e_low - p) <= atr * 2.2]
@@ -862,6 +886,10 @@ def generate_trading_plan_and_stats(
             "fvg_wr_15": fvg_wr_15,
             "ifvg_wr_15": ifvg_wr_15,
             "expectancy_r": expectancy_r,
+            "trend_filtered_samples": trend_filtered_samples,
+            "trend_filtered_wr_15": trend_filtered_wr_15,
+            "trend_filtered_expectancy_r": trend_filtered_expectancy_r,
+            "atr_sl_mult": 0.9,
             "cost_r": 0.05,
             "max_hold_bars": 40,
         },
@@ -872,15 +900,15 @@ def generate_trading_plan_and_stats(
     }
 
 
-
-def compute_direction_indicators(df_ohlc, smc_trend: str = "NEUTRAL") -> dict:
-    """计算 EMA 均线排列、MACD、RSI(14)、ADX(14)/±DI、ROC(10) 动量及量能共振，辅助判断交易方向"""
+def compute_direction_indicators(df_ohlc, smc_trend: str = "NEUTRAL", fvgs: Optional[list] = None) -> dict:
+    """计算 EMA 均线排列、MACD、RSI(14)、ADX(14)/±DI、ROC(10)、ATR(14) 波动率及量价位置诊断，辅助判断交易方向"""
     import pandas as pd
 
     if df_ohlc is None or len(df_ohlc) < 20:
         return {}
 
     closes = df_ohlc["close"].astype(float).reset_index(drop=True)
+    opens = df_ohlc["open"].astype(float).reset_index(drop=True) if "open" in df_ohlc.columns else closes
     highs = df_ohlc["high"].astype(float).reset_index(drop=True)
     lows = df_ohlc["low"].astype(float).reset_index(drop=True)
     has_vol = "volume" in df_ohlc.columns
@@ -936,14 +964,24 @@ def compute_direction_indicators(df_ohlc, smc_trend: str = "NEUTRAL") -> dict:
     else:
         rsi_dir, rsi_label = "NEUTRAL", "中性"
 
-    # 4. ADX (14) +DI / -DI
+    # 4. ADX (14) +DI / -DI & ATR (14)
     up_move = highs.diff()
     down_move = -lows.diff()
     plus_dm = up_move.where((up_move > down_move) & (up_move > 0), 0.0)
     minus_dm = down_move.where((down_move > up_move) & (down_move > 0), 0.0)
     prev_close = closes.shift(1)
     tr = pd.concat([(highs - lows), (highs - prev_close).abs(), (lows - prev_close).abs()], axis=1).max(axis=1)
-    atr14 = tr.ewm(alpha=1.0 / 14.0, adjust=False).mean().replace(0, np.nan)
+    atr14_series = tr.ewm(alpha=1.0 / 14.0, adjust=False).mean()
+    atr14 = atr14_series.replace(0, np.nan)
+    atr_val = float(atr14_series.fillna(0.0).iloc[-1])
+    atr_pct = (atr_val / price * 100.0) if price > 0 else 0.0
+    if atr_pct >= 3.5:
+        atr_label = "高波动"
+    elif atr_pct >= 2.0:
+        atr_label = "中高波动"
+    else:
+        atr_label = "常规波动"
+
     plus_di = 100.0 * (plus_dm.ewm(alpha=1.0 / 14.0, adjust=False).mean() / atr14)
     minus_di = 100.0 * (minus_dm.ewm(alpha=1.0 / 14.0, adjust=False).mean() / atr14)
     dx = (100.0 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)).fillna(0.0)
@@ -983,6 +1021,83 @@ def compute_direction_indicators(df_ohlc, smc_trend: str = "NEUTRAL") -> dict:
         else:
             vol_label = "量能平稳"
 
+    # 7. 量价位置自动诊断（结合最新 K 线形态 + 量比 + 邻近活跃 FVG/iFVG）
+    last_open = float(opens.iloc[-1])
+    last_high = float(highs.iloc[-1])
+    last_low = float(lows.iloc[-1])
+    bar_range = max(last_high - last_low, 1e-6)
+    upper_wick_ratio = (last_high - max(last_open, price)) / bar_range
+    lower_wick_ratio = (min(last_open, price) - last_low) / bar_range
+    is_bull_bar = price >= last_open
+    near_tol = max(atr_val * 0.65, price * 0.008)
+
+    near_res_zone = None
+    near_sup_zone = None
+    for z in (fvgs or []):
+        is_inv = bool(z.get("is_inverted"))
+        if is_inv:
+            if z.get("ifvg_mitigated") or z.get("ifvg_invalidated"):
+                continue
+            z_dir = z.get("ifvg_direction")
+            z_name = f"iFVG #{z.get('id')}"
+        else:
+            if z.get("mitigated"):
+                continue
+            z_dir = z.get("direction")
+            z_name = f"FVG #{z.get('id')}"
+        z_bot = float(z.get("bottom", 0.0))
+        z_top = float(z.get("top", 0.0))
+        if z_top <= 0 or z_bot <= 0:
+            continue
+        in_or_near = (z_bot - near_tol) <= price <= (z_top + near_tol)
+        if not in_or_near:
+            continue
+        if z_dir == "BEARISH" and near_res_zone is None:
+            near_res_zone = (z_name, z_bot, z_top)
+        elif z_dir == "BULLISH" and near_sup_zone is None:
+            near_sup_zone = (z_name, z_bot, z_top)
+
+    if near_res_zone is not None:
+        zn, zb, zt = near_res_zone
+        if vol_ratio >= 1.25 and is_bull_bar and price > zt:
+            vp_label, vp_level = "阻力区放量突破 · 动能偏强", "bull"
+            vp_detail = f"放量 ({vol_ratio:.2f}x) 站上 {zn} (${zb:.2f}-${zt:.2f})，可留意回踩确认"
+        elif vol_ratio >= 1.25 and (upper_wick_ratio >= 0.42 or not is_bull_bar):
+            vp_label, vp_level = "阻力区放量滞涨 · 警惕派发", "bear"
+            vp_detail = f"测试 {zn} (${zb:.2f}-${zt:.2f}) 放量 ({vol_ratio:.2f}x) 但受阻收阴/留上影"
+        elif vol_ratio <= 0.8:
+            vp_label, vp_level = "阻力区缩量上冲 · 防假突破", "warning"
+            vp_detail = f"顶入 {zn} (${zb:.2f}-${zt:.2f}) 但量比仅 {vol_ratio:.2f}x，追高胜率偏低"
+        else:
+            vp_label, vp_level = "触及阻力区 · 观察放量方向", "warning"
+            vp_detail = f"现价位于 {zn} (${zb:.2f}-${zt:.2f}) 压制带，等待明确表态"
+    elif near_sup_zone is not None:
+        zn, zb, zt = near_sup_zone
+        if vol_ratio >= 1.25 and not is_bull_bar and price < zb:
+            vp_label, vp_level = "支撑区放量跌破 · 防真破位", "bear"
+            vp_detail = f"放量 ({vol_ratio:.2f}x) 击穿 {zn} (${zb:.2f}-${zt:.2f})，慎接飞刀"
+        elif vol_ratio >= 1.25 and (lower_wick_ratio >= 0.38 or is_bull_bar):
+            vp_label, vp_level = "支撑区放量承接 · 留意止跌", "bull"
+            vp_detail = f"回踩 {zn} (${zb:.2f}-${zt:.2f}) 放量 ({vol_ratio:.2f}x) 有买盘护盘"
+        elif vol_ratio <= 0.8:
+            vp_label, vp_level = "支撑区缩量回踩 · 等止跌确认", "neutral"
+            vp_detail = f"靠近 {zn} (${zb:.2f}-${zt:.2f}) 量能偏弱 ({vol_ratio:.2f}x)，抛压暂缓"
+        else:
+            vp_label, vp_level = "触及支撑区 · 留意企稳信号", "neutral"
+            vp_detail = f"现价位于 {zn} (${zb:.2f}-${zt:.2f}) 支撑带，观察下影或小周期转多"
+    elif vol_ratio >= 1.5 and is_bull_bar:
+        vp_label, vp_level = "放量上涨 · 关注次日延续", "bull"
+        vp_detail = f"当前量比 {vol_ratio:.2f}x 放量阳线，若非交割日则资金态度偏积极"
+    elif vol_ratio >= 1.5 and not is_bull_bar:
+        vp_label, vp_level = "放量下跌 · 警惕抛压延续", "bear"
+        vp_detail = f"当前量比 {vol_ratio:.2f}x 放量阴线，短线空头主导，等待缩量企稳"
+    elif vol_ratio <= 0.7:
+        vp_label, vp_level = "缩量观望 · 等待资金表态", "neutral"
+        vp_detail = f"当前量比仅 {vol_ratio:.2f}x，趋势推进动力不足，宜轻仓或观望"
+    else:
+        vp_label, vp_level = "量价中性 · 按关键位执行", "neutral"
+        vp_detail = f"当前量比 {vol_ratio:.2f}x，无明显异动，耐心等待靠近 FVG/关键结构"
+
     smc_dir = "BULL" if smc_trend == "BULLISH" else ("BEAR" if smc_trend == "BEARISH" else "NEUTRAL")
     votes = [smc_dir, ema_dir, macd_dir, rsi_dir, adx_dir, roc_dir]
     bull_votes = sum(1 for v in votes if v == "BULL")
@@ -1000,6 +1115,15 @@ def compute_direction_indicators(df_ohlc, smc_trend: str = "NEUTRAL") -> dict:
         c_label, c_level = "偏空共振", "bear"
     else:
         c_label, c_level = "多空分歧 · 观望", "neutral"
+
+    # 量能闸门：缩量（量比 <= 0.7x）时降级强共振标签为琥珀色提醒，避免缩量虚涨/虚跌误导追单
+    if vol_ratio <= 0.7:
+        if c_level in ("strong_bull", "bull"):
+            c_label = "偏多 · 缺量确认" if c_level == "strong_bull" else "弱多 · 缩量观望"
+            c_level = "neutral"
+        elif c_level in ("strong_bear", "bear"):
+            c_label = "偏空 · 缺量确认" if c_level == "strong_bear" else "弱空 · 缩量观望"
+            c_level = "neutral"
 
     return {
         "consensus": {
@@ -1046,6 +1170,18 @@ def compute_direction_indicators(df_ohlc, smc_trend: str = "NEUTRAL") -> dict:
         "volume": {
             "ratio": round(vol_ratio, 2),
             "label": vol_label,
+        },
+        "atr": {
+            "value": round(atr_val, 2),
+            "pct": round(atr_pct, 2),
+            "sl_min": round(atr_val * 1.0, 2),
+            "sl_max": round(atr_val * 1.5, 2),
+            "label": atr_label,
+        },
+        "vp_diagnosis": {
+            "label": vp_label,
+            "level": vp_level,
+            "detail": vp_detail,
         },
     }
 
@@ -1108,7 +1244,7 @@ def run_smc_payload(symbol: str, interval: str, swing_length: int, min_fvg_pct: 
         quote_time = rt_quote["updated_at"]
 
     htf_context = None if is_mock else fetch_htf_context(symbol, interval, swing_len=swing_len)
-    direction_indicators = compute_direction_indicators(analyzer.df, analyzer.current_trend)
+    direction_indicators = compute_direction_indicators(analyzer.df, analyzer.current_trend, fvgs=fvgs)
     trading_plan = generate_trading_plan_and_stats(
         analyzer=analyzer,
         candles=candles,
