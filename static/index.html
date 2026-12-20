@@ -98,6 +98,15 @@
           <span>QQQM/SPY 波段评估</span>
         </button>
 
+        <button id="btnOpenEtf"
+                class="px-3.5 py-2 rounded-xl bg-emerald-600/90 hover:bg-emerald-500 active:scale-[0.99] text-white text-xs font-semibold shadow-lg shadow-emerald-600/20 flex items-center gap-1.5 transition cursor-pointer"
+                title="查看 QQQM / SPY 最佳波段与定投买入区">
+          <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M12 8c-1.657 0-3 .895-3 2s1.343 2 3 2 3 .895 3 2-1.343 2-3 2m0-8V7m0 10v-1m9-4a9 9 0 11-18 0 9 9 0 0118 0z"/>
+          </svg>
+          <span>QQQM / SPY 定投区</span>
+        </button>
+
         <button id="btnSavePng"
                 class="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-medium flex items-center gap-1.5 transition cursor-pointer"
                 title="保存高清静态图表到本地 smc_charts 目录">
@@ -119,6 +128,7 @@
         <button data-sym="MSFT" class="watch-pill px-2.5 py-0.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 text-slate-200 border border-slate-700/70 font-mono-num transition">MSFT</button>
         <button data-sym="META" class="watch-pill px-2.5 py-0.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 text-slate-200 border border-slate-700/70 font-mono-num transition">META</button>
         <button data-sym="AMD"  class="watch-pill px-2.5 py-0.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 text-slate-200 border border-slate-700/70 font-mono-num transition">AMD</button>
+        <button data-sym="QQQM" class="watch-pill px-2.5 py-0.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 text-slate-200 border border-slate-700/70 font-mono-num transition">QQQM</button>
         <button data-sym="QQQ"  class="watch-pill px-2.5 py-0.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 text-slate-200 border border-slate-700/70 font-mono-num transition">QQQ</button>
         <button data-sym="SPY"  class="watch-pill px-2.5 py-0.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 text-slate-200 border border-slate-700/70 font-mono-num transition">SPY</button>
       </div>
@@ -485,6 +495,35 @@
     </div>
   </div>
 
+  <!-- QQQM / SPY 波段与定投买入区弹窗 -->
+  <div id="etfModal" class="fixed inset-0 z-40 hidden bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="w-full max-w-6xl max-h-[88vh] bg-slate-900 border border-slate-700/80 rounded-2xl shadow-2xl flex flex-col overflow-hidden">
+      <div class="px-5 py-3.5 border-b border-slate-800 flex items-center justify-between gap-3 bg-slate-900/95">
+        <div>
+          <h2 class="text-sm sm:text-base font-bold text-white flex items-center gap-2">
+            <span>QQQM / SPY 最佳波段 &amp; 定投买入区</span>
+            <span id="etfBadge" class="px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">待加载</span>
+          </h2>
+          <p id="etfMeta" class="text-[11px] text-slate-400 mt-0.5">结合 52 周高点回撤档位、MA50/MA120/MA200 均线、RSI(14) 与日线 SMC FVG/iFVG 支撑</p>
+        </div>
+        <div class="flex items-center gap-2">
+          <button id="btnRefreshEtf" class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer">
+            <svg id="etfSpinner" class="w-3.5 h-3.5 hidden animate-spin" fill="none" viewBox="0 0 24 24">
+              <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+              <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z"></path>
+            </svg>
+            <span>刷新数据</span>
+          </button>
+          <button id="btnCloseEtf" class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-xs transition cursor-pointer">关闭</button>
+        </div>
+      </div>
+      <div id="etfContent" class="flex-1 overflow-auto p-4 grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <div class="col-span-full text-center py-12 text-xs text-slate-500">点击打开自动计算 QQQM / SPY 最新买入区间...</div>
+      </div>
+    </div>
+  </div>
+
   <script src="/static/app.js"></script>
+  <script src="/static/etf.js"></script>
 </body>
 </html>

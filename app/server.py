@@ -9,6 +9,7 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 import pandas as pd
 
 from app.config import CHARTS_DIR, LAST_ANALYSIS_STATE, STATIC_DIR
+from app.etf_zones import analyze_etf_zones
 from app.paper_trading import PAPER_ENGINE, send_order_to_futu_simulate
 from app.quotes import fetch_realtime_quote, reset_futu_quote_ctx
 from app.scanner import get_cached_scan, scan_sp500
@@ -194,6 +195,18 @@ class SMCRequestHandler(BaseHTTPRequestHandler):
                     fee_mode=fee_mode,
                     force_refresh=force_refresh,
                 )
+                self._send_json(result, 200)
+            except Exception as exc:
+                traceback.print_exc()
+                self._send_json({"ok": False, "error": str(exc)}, 500)
+            return
+
+        if path == "/api/etf_zones":
+            qs = parse_qs(parsed.query)
+            raw_syms = qs.get("symbols", ["QQQM,SPY"])[0]
+            symbols = [s.strip().upper() for s in raw_syms.split(",") if s.strip()]
+            try:
+                result = analyze_etf_zones(symbols)
                 self._send_json(result, 200)
             except Exception as exc:
                 traceback.print_exc()
