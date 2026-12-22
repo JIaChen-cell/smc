@@ -16,7 +16,9 @@ const state = {
   isQuoteFetching: false,
   lastScanData: null,
   scanSortKey: 'default',
-  scanSortDir: 'desc'
+  scanSortDir: 'desc',
+  planMonitor: null,
+  planAlertsEnabled: false
 };
 
 const TIMEFRAME_DEFAULT_FVG = {
@@ -29,6 +31,14 @@ const TIMEFRAME_DEFAULT_FVG = {
 
 const DEFAULT_WATCHLIST = ['NVDA', 'AAPL', 'TSLA', 'MSFT', 'META', 'AMD', 'QQQ', 'SPY'];
 const WATCHLIST_STORAGE_KEY = 'smc_quick_watchlist';
+const PLAN_ALERTS_STORAGE_KEY = 'smc_plan_alerts_enabled';
+
+const PLAN_STATUS_META = {
+  waiting: { label: '等待触发', cls: 'bg-sky-500/10 text-sky-300 border-sky-500/30' },
+  triggered: { label: '已进入入场区', cls: 'bg-cyan-500/20 text-cyan-300 border-cyan-400/50' },
+  invalidated: { label: '计划已失效', cls: 'bg-rose-500/15 text-rose-300 border-rose-500/40' },
+  expired: { label: '计划已过期', cls: 'bg-slate-700/50 text-slate-400 border-slate-600' }
+};
 
 const PREFLIGHT_ITEMS = [
   {
@@ -548,6 +558,13 @@ function buildAiPrompt() {
     const atrRatio = (di.atr && di.atr.value > 0) ? ` (约 ${(slDist / di.atr.value).toFixed(2)}x ATR)` : '';
     lines.push(`- ${p.tag} | ${p.side === 'LONG' ? '做多' : '做空'} | ${p.title} (权重 ${p.probability_weight}%, 盈亏比 1:${p.rr_ratio})`);
     lines.push(`  入场 $${p.entry_low.toFixed(2)}–$${p.entry_high.toFixed(2)} (中轴 $${p.entry_optimal.toFixed(2)}) | 止损 $${p.stop_loss.toFixed(2)} (距离 $${slDist.toFixed(2)}${atrRatio}) | TP1 $${p.tp1.toFixed(2)} / TP2 $${p.tp2.toFixed(2)} / TP3 $${p.tp3.toFixed(2)}`);
+    const pbt = p.plan_backtest;
+    if (pbt) {
+      const ciTxt = (pbt.ci95_low !== null && pbt.ci95_low !== undefined) ? `${pbt.ci95_low}%–${pbt.ci95_high}%` : '--';
+      lines.push(`  计划级回测：${pbt.samples} 笔（${pbt.confidence_label}）| TP1胜率 ${pbt.win_rate_tp1 ?? '--'}%（95%CI ${ciTxt}）| TP2胜率 ${pbt.win_rate_tp2 ?? '--'}% | 按计划期望 ${pbt.expectancy_r ?? '--'}R`);
+    }
+    const pstate = getPlanMonitorStatus(p);
+    lines.push(`  当前状态：${(PLAN_STATUS_META[pstate] || PLAN_STATUS_META.waiting).label} | 有效期至 ${formatPlanExpiry(p.expires_at_ts)}`);
     lines.push(`  触发条件：${p.trigger_condition || '--'}`);
   });
 
@@ -697,6 +714,178 @@ function showToast(msg, type = 'info') {
   el._timer = setTimeout(() => el.classList.add('hidden'), 4200);
 }
 
+function formatPlanExpiry(ts) {
+  const num = Number(ts || 0);
+  if (!num) return '--';
+  const d = new Date(num * 1000);
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mi = String(d.getMinutes()).padStart(2, '0');
+  return `${mm}-${dd} ${hh}:${mi}`;
+}
+
+function updatePlanAlertButton() {
+  const btn = document.getElementById('btnPlanAlert');
+  if (!btn) return;
+  const canNotify = ('Notification' in window) && Notification.permission === 'granted';
+  if (state.planAlertsEnabled) {
+    btn.textContent = canNotify ? '🔔 到价提醒已开启' : '🔔 站内提醒已开启';
+    btn.className = 'shrink-0 px-2.5 py-1 rounded-lg text-[10px] font-semibold border bg-emerald-500/15 text-emerald-300 border-emerald-500/40 hover:bg-emerald-500/25 transition cursor-pointer';
+  } else {
+    btn.textContent = '🔔 开启到价提醒';
+    btn.className = 'shrink-0 px-2.5 py-1 rounded-lg text-[10px] font-semibold border bg-slate-800 text-slate-300 border-slate-700 hover:bg-slate-700 transition cursor-pointer';
+  }
+}
+
+function initPlanAlerts() {
+  try {
+    state.planAlertsEnabled = localStorage.getItem(PLAN_ALERTS_STORAGE_KEY) === '1';
+  } catch (e) {
+    state.planAlertsEnabled = false;
+  }
+  const btn = document.getElementById('btnPlanAlert');
+  if (btn) {
+    btn.addEventListener('click', async () => {
+      const next = !state.planAlertsEnabled;
+      let browserGranted = false;
+      if (next && ('Notification' in window)) {
+        if (Notification.permission === 'granted') {
+          browserGranted = true;
+        } else if (Notification.permission === 'default') {
+          try {
+            const perm = await Notification.requestPermission();
+            browserGranted = perm === 'granted';
+          } catch (e) {
+            browserGranted = false;
+          }
+        }
+      }
+      state.planAlertsEnabled = next;
+      try {
+        localStorage.setItem(PLAN_ALERTS_STORAGE_KEY, next ? '1' : '0');
+      } catch (e) {
+        // 忽略本地存储异常
+      }
+      updatePlanAlertButton();
+      if (next) {
+        showToast(browserGranted ? '到价提醒已开启：进入入场区、触及失效位或过期时会弹出通知' : '站内到价提醒已开启（浏览器通知未授权，将在页面内提示）', 'success');
+      } else {
+        showToast('到价提醒已关闭', 'info');
+      }
+    });
+  }
+  updatePlanAlertButton();
+}
+
+function sendBrowserPlanNotification(title, body, tag) {
+  if (!('Notification' in window) || Notification.permission !== 'granted') return;
+  try {
+    const n = new Notification(title, { body, tag });
+    n.onclick = () => {
+      window.focus();
+      n.close();
+    };
+  } catch (e) {
+    // 忽略浏览器通知异常
+  }
+}
+
+function getPlanMonitorStatus(plan) {
+  const stored = state.planMonitor && state.planMonitor.plans && state.planMonitor.plans[plan.id];
+  if (stored && PLAN_STATUS_META[stored.status]) return stored.status;
+  if (plan && plan.state && PLAN_STATUS_META[plan.state.status]) return plan.state.status;
+  return 'waiting';
+}
+
+function getCurrentPlanStatus(plan, price, nowSec, prevStatus = 'waiting') {
+  if (prevStatus === 'invalidated' || prevStatus === 'expired') return prevStatus;
+  const side = plan.side;
+  const stop = Number(plan.stop_loss || 0);
+  const low = Number(plan.entry_low || 0);
+  const high = Number(plan.entry_high || 0);
+  const isReversal = plan.id === 'plan_c';
+  const hitStop = price > 0 && stop > 0 && (
+    (side === 'LONG' && price <= stop) || (side === 'SHORT' && price >= stop)
+  );
+  if (prevStatus === 'triggered') {
+    return hitStop ? 'invalidated' : 'triggered';
+  }
+  if (!isReversal && hitStop) return 'invalidated';
+  if (price > 0 && price >= low && price <= high) return 'triggered';
+  const exp = Number(plan.expires_at_ts || 0);
+  if (exp > 0 && nowSec >= exp) return 'expired';
+  return 'waiting';
+}
+
+function initPlanMonitor(data) {
+  state.planMonitor = { key: `${data.symbol}|${data.interval}`, plans: {} };
+  const tp = data.trading_plan || {};
+  const plans = tp.plans || (tp.primary_plan ? [tp.primary_plan] : []);
+  const price = Number(data.latest_close || 0);
+  const nowSec = Date.now() / 1000;
+  plans.forEach(plan => {
+    let status = plan.state && PLAN_STATUS_META[plan.state.status] ? plan.state.status : null;
+    if (!status) status = getCurrentPlanStatus(plan, price, nowSec, 'waiting');
+    state.planMonitor.plans[plan.id] = { status };
+  });
+}
+
+function handlePlanTransition(plan, prevStatus, nextStatus, price) {
+  if (!state.planAlertsEnabled) return;
+  const d = state.data || {};
+  const sym = d.symbol || '';
+  const tf = String(d.interval || '').toUpperCase();
+  const meta = PLAN_STATUS_META[nextStatus] || PLAN_STATUS_META.waiting;
+  const title = `${sym} ${tf} ${plan.tag} ${meta.label}`;
+  let body = '';
+  let toastType = 'info';
+  if (nextStatus === 'triggered') {
+    body = `现价 $${price.toFixed(2)} 进入入场区 $${Number(plan.entry_low).toFixed(2)}-$${Number(plan.entry_high).toFixed(2)}，止损 $${Number(plan.stop_loss).toFixed(2)}，TP1 $${Number(plan.tp1).toFixed(2)}`;
+    toastType = 'success';
+  } else if (nextStatus === 'invalidated') {
+    body = `现价 $${price.toFixed(2)} 触及失效位 $${Number(plan.stop_loss).toFixed(2)}，原计划作废`;
+    toastType = 'error';
+  } else if (nextStatus === 'expired') {
+    body = `有效期内价格未进入入场区 $${Number(plan.entry_low).toFixed(2)}-$${Number(plan.entry_high).toFixed(2)}`;
+    toastType = 'warning';
+  }
+  if (!body) return;
+  showToast(`🔔 ${title}：${body}`, toastType);
+  sendBrowserPlanNotification(title, body, `smc-plan-${sym}-${d.interval}-${plan.id}`);
+}
+
+function checkPlanMonitor(price) {
+  const d = state.data;
+  if (!d || !d.trading_plan) return;
+  if (!state.planMonitor) initPlanMonitor(d);
+  const plans = d.trading_plan.plans || [];
+  const nowSec = Date.now() / 1000;
+  const curPrice = Number(price || d.latest_close || 0);
+  let changed = false;
+  plans.forEach(plan => {
+    let entry = state.planMonitor.plans[plan.id];
+    if (!entry) {
+      const initial = plan.state && PLAN_STATUS_META[plan.state.status]
+        ? plan.state.status
+        : getCurrentPlanStatus(plan, curPrice, nowSec, 'waiting');
+      state.planMonitor.plans[plan.id] = { status: initial };
+      changed = true;
+      return;
+    }
+    const next = getCurrentPlanStatus(plan, curPrice, nowSec, entry.status);
+    if (next !== entry.status) {
+      const prev = entry.status;
+      entry.status = next;
+      changed = true;
+      handlePlanTransition(plan, prev, next, curPrice);
+    }
+  });
+  if (changed && state.activeTab === 'plan') {
+    renderSidePanel();
+  }
+}
+
 async function fetchAnalysis() {
   const symbol = document.getElementById('inputSymbol').value.trim().toUpperCase() || 'NVDA';
   const swingLen = parseInt(document.getElementById('inputSwing').value, 10) || 4;
@@ -726,6 +915,7 @@ async function fetchAnalysis() {
     state.highlightZoneId = null;
     state.highlightStructIdx = null;
     state.selectedPlanId = 'plan_a';
+    initPlanMonitor(json);
 
     const total = json.candles.length;
     state.viewCount = Math.min(total, 95);
@@ -866,8 +1056,11 @@ function renderSidePanel() {
     const bt = tp.backtest;
     const plans = tp.plans || (tp.primary_plan ? [tp.primary_plan] : []);
 
+    const btWindowNote = bt.backtest_start
+      ? ` · 回测 ${bt.backtest_start}~${bt.backtest_end || '--'} (${bt.backtest_bars || '--'}根K线${bt.backtest_extended ? '·长历史' : ''})`
+      : '';
     const sampleNote = bt.total_samples > 0
-      ? `实测 ${bt.total_samples} 笔 · 含 ${bt.cost_r ?? 0.05}R 成本 / ${bt.max_hold_bars ?? 40}K超时`
+      ? `实测 ${bt.total_samples} 笔${btWindowNote} · 含 ${bt.cost_r ?? 0.05}R 成本 / ${bt.max_hold_bars ?? 40}K超时`
       : '暂无已完结回测样本（不采用虚高默认值）';
     const fmtWr = (v) => (v === null || v === undefined || Number.isNaN(Number(v))) ? '--' : `${Number(v).toFixed(1)}%`;
     const fmtExp = (v) => {
@@ -978,46 +1171,64 @@ function renderSidePanel() {
       const isLong = plan.side === 'LONG';
       const isSelected = state.selectedPlanId === plan.id;
       const curP = Number(d.latest_close || 0);
-      const inEntryZone = curP >= plan.entry_low && curP <= plan.entry_high;
+      const planStatus = getPlanMonitorStatus(plan);
+      const statusMeta = PLAN_STATUS_META[planStatus] || PLAN_STATUS_META.waiting;
+      const isDeadPlan = planStatus === 'invalidated' || planStatus === 'expired';
+      const expiryTxt = formatPlanExpiry(plan.expires_at_ts || plan.expires_at);
       let triggerBadgeHtml = '';
-      if (curP > 0) {
-        if (inEntryZone) {
-          const optDiff = plan.entry_optimal - curP;
-          const optSign = optDiff >= 0 ? '+' : '';
-          triggerBadgeHtml = `
-            <div class="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-cyan-500/15 border border-cyan-400/40 text-[11px] font-mono-num">
-              <span class="font-bold text-cyan-300 font-sans">● 已进入触发区</span>
-              <span class="text-cyan-200">距最佳挂单 ${optSign}$${optDiff.toFixed(2)}</span>
-            </div>
-          `;
-        } else if (curP < plan.entry_low) {
-          const pts = plan.entry_low - curP;
-          const pct = (pts / curP) * 100;
-          triggerBadgeHtml = `
-            <div class="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-sky-500/10 border border-sky-500/30 text-[11px] font-mono-num">
-              <span class="text-slate-300 font-sans">距触发还差</span>
-              <span class="font-bold text-sky-300">需上涨 +$${pts.toFixed(2)} (+${pct.toFixed(2)}%)</span>
-            </div>
-          `;
-        } else {
-          const pts = curP - plan.entry_high;
-          const pct = (pts / curP) * 100;
-          triggerBadgeHtml = `
-            <div class="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-[11px] font-mono-num">
-              <span class="text-slate-300 font-sans">距触发还差</span>
-              <span class="font-bold text-amber-300">需回调 -$${pts.toFixed(2)} (-${pct.toFixed(2)}%)</span>
-            </div>
-          `;
-        }
+      if (planStatus === 'invalidated') {
+        triggerBadgeHtml = `
+          <div class="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-rose-500/10 border border-rose-500/40 text-[11px] font-mono-num">
+            <span class="font-bold text-rose-300 font-sans">✕ 计划已失效</span>
+            <span class="text-rose-200/90">已触及失效位 $${Number(plan.stop_loss).toFixed(2)}</span>
+          </div>
+        `;
+      } else if (planStatus === 'expired') {
+        triggerBadgeHtml = `
+          <div class="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-slate-800/70 border border-slate-700 text-[11px] font-mono-num">
+            <span class="font-bold text-slate-400 font-sans">⏳ 计划已过期</span>
+            <span class="text-slate-500">有效期至 ${expiryTxt}</span>
+          </div>
+        `;
+      } else if (planStatus === 'triggered' || (curP > 0 && curP >= plan.entry_low && curP <= plan.entry_high)) {
+        const optDiff = plan.entry_optimal - curP;
+        const optSign = optDiff >= 0 ? '+' : '';
+        triggerBadgeHtml = `
+          <div class="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-cyan-500/15 border border-cyan-400/40 text-[11px] font-mono-num">
+            <span class="font-bold text-cyan-300 font-sans">● 已进入入场区</span>
+            <span class="text-cyan-200">距最佳挂单 ${optSign}$${optDiff.toFixed(2)}</span>
+          </div>
+        `;
+      } else if (curP > 0 && curP < plan.entry_low) {
+        const pts = plan.entry_low - curP;
+        const pct = (pts / curP) * 100;
+        triggerBadgeHtml = `
+          <div class="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-sky-500/10 border border-sky-500/30 text-[11px] font-mono-num">
+            <span class="text-slate-300 font-sans">距触发还差</span>
+            <span class="font-bold text-sky-300">需上涨 +$${pts.toFixed(2)} (+${pct.toFixed(2)}%)</span>
+          </div>
+        `;
+      } else if (curP > 0) {
+        const pts = curP - plan.entry_high;
+        const pct = (pts / curP) * 100;
+        triggerBadgeHtml = `
+          <div class="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-[11px] font-mono-num">
+            <span class="text-slate-300 font-sans">距触发还差</span>
+            <span class="font-bold text-amber-300">需回调 -$${pts.toFixed(2)} (-${pct.toFixed(2)}%)</span>
+          </div>
+        `;
       }
+      const expiryHtml = isDeadPlan ? '' : `<div class="text-[10px] text-slate-500 mt-1">🕒 计划有效期至 ${expiryTxt}${plan.valid_minutes ? `（${plan.valid_minutes} 分钟）` : ''}</div>`;
 
       const sideBadge = isLong
         ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
         : 'bg-rose-500/20 text-rose-300 border-rose-500/40';
 
-      const cardBorder = isSelected
-        ? 'border-cyan-400 ring-1 ring-cyan-400/40 bg-gradient-to-b from-slate-900 to-slate-950 shadow-lg shadow-cyan-500/10'
-        : 'border-slate-800 hover:border-slate-700 bg-slate-950/85 opacity-90 hover:opacity-100';
+      const cardBorder = isDeadPlan
+        ? 'border-slate-800 bg-slate-950/55 opacity-65'
+        : (isSelected
+            ? 'border-cyan-400 ring-1 ring-cyan-400/40 bg-gradient-to-b from-slate-900 to-slate-950 shadow-lg shadow-cyan-500/10'
+            : 'border-slate-800 hover:border-slate-700 bg-slate-950/85 opacity-90 hover:opacity-100');
 
       const chartBadge = isSelected
         ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-cyan-500/20 text-cyan-300 border border-cyan-500/40">📍 图表显示中</span>`
@@ -1027,6 +1238,41 @@ function renderSidePanel() {
         .map(r => `<li class="flex items-start gap-1.5"><span class="text-sky-400 mt-0.5">•</span><span>${r}</span></li>`)
         .join('');
 
+      const pbt = plan.plan_backtest || null;
+      const confStyles = {
+        none: 'bg-slate-800 text-slate-400 border-slate-700',
+        low: 'bg-rose-500/15 text-rose-300 border-rose-500/30',
+        medium: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
+        high: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+      };
+      const confCls = pbt ? (confStyles[pbt.confidence_level] || confStyles.none) : confStyles.none;
+      const pbtHtml = pbt ? `
+        <div class="p-2 rounded-lg bg-slate-900/85 border border-slate-800 space-y-1">
+          <div class="flex items-center justify-between gap-2 text-[10px]">
+            <span class="text-slate-300 font-semibold">计划级回测 <span class="text-slate-500 font-normal">· ${pbt.archetype || '同类型历史结构'}</span></span>
+            <span class="px-1.5 py-0.5 rounded border font-semibold shrink-0 ${confCls}">${pbt.confidence_label || '--'}</span>
+          </div>
+          <div class="grid grid-cols-3 gap-1 text-[10px] font-mono-num">
+            <div class="p-1.5 rounded bg-slate-950/70 border border-slate-800/80">
+              <div class="text-slate-500 font-sans">有效样本</div>
+              <div class="font-bold text-slate-200">${pbt.samples} 笔</div>
+            </div>
+            <div class="p-1.5 rounded bg-slate-950/70 border border-slate-800/80">
+              <div class="text-slate-500 font-sans">TP1 胜率</div>
+              <div class="font-bold text-cyan-300">${fmtWr(pbt.win_rate_tp1)}</div>
+            </div>
+            <div class="p-1.5 rounded bg-slate-950/70 border border-slate-800/80">
+              <div class="text-slate-500 font-sans">按计划期望</div>
+              <div class="font-bold ${Number(pbt.expectancy_r) >= 0 ? 'text-emerald-300' : 'text-rose-300'}">${fmtExp(pbt.expectancy_r)}</div>
+            </div>
+          </div>
+          <div class="text-[10px] text-slate-500 leading-snug">
+            95% 置信区间：${pbt.ci95_low !== null && pbt.ci95_low !== undefined ? `${pbt.ci95_low}% – ${pbt.ci95_high}%` : '--'}
+            · TP2(≈${(pbt.targets_r && pbt.targets_r.tp2) ? pbt.targets_r.tp2 : '--'}R) 胜率 ${fmtWr(pbt.win_rate_tp2)}
+          </div>
+        </div>
+      ` : `<div class="text-[10px] text-slate-500 px-2 py-1 rounded bg-slate-900/70 border border-slate-800">暂无该计划的历史同类型样本</div>`;
+
       return `
         <div data-plan-id="${plan.id}" class="plan-card p-3.5 rounded-xl border transition cursor-pointer space-y-2.5 ${cardBorder}">
           <div class="flex items-center justify-between gap-2">
@@ -1035,6 +1281,9 @@ function renderSidePanel() {
               <span class="px-2 py-0.5 rounded text-[11px] font-bold border ${sideBadge}">
                 ${isLong ? '做多 LONG' : '做空 SHORT'}
               </span>
+              <span class="px-2 py-0.5 rounded-full text-[10px] font-semibold border ${statusMeta.cls}">
+                ${statusMeta.label}
+              </span>
             </div>
             ${chartBadge}
           </div>
@@ -1042,8 +1291,8 @@ function renderSidePanel() {
           <div class="flex items-center justify-between text-xs">
             <span class="font-bold text-white">${plan.title}</span>
             <div class="font-mono-num text-right shrink-0">
-              <span class="text-[11px] text-slate-400">预估胜率 </span>
-              <span class="text-sm font-bold text-cyan-300">${fmtWr(plan.estimated_win_rate)}</span>
+              <span class="text-[11px] text-slate-400">TP1 历史胜率 </span>
+              <span class="text-sm font-bold text-cyan-300">${pbt ? fmtWr(pbt.win_rate_tp1) : fmtWr(plan.estimated_win_rate)}</span>
             </div>
           </div>
 
@@ -1051,6 +1300,8 @@ function renderSidePanel() {
             <span class="truncate">依托：<strong class="text-white">${plan.setup_source}</strong></span>
             <span class="font-mono-num text-sky-400 shrink-0">盈亏比 1 : ${plan.rr_ratio}</span>
           </div>
+
+          ${pbtHtml}
 
           <div class="grid grid-cols-2 gap-2 text-xs font-mono-num">
             <div class="p-2 rounded-lg bg-cyan-950/30 border border-cyan-500/30">
@@ -1084,6 +1335,7 @@ function renderSidePanel() {
           </div>
 
           ${triggerBadgeHtml}
+          ${expiryHtml}
 
           <div class="text-[11px] text-amber-200/90 bg-amber-950/20 border border-amber-500/20 rounded-lg px-2.5 py-1.5 leading-relaxed">
             <strong>触发条件：</strong>${plan.trigger_condition}
@@ -1091,12 +1343,12 @@ function renderSidePanel() {
 
           <!-- 一键模拟下单动作栏 -->
           <div class="grid grid-cols-2 gap-2 pt-1">
-            <button data-exec-plan="${plan.id}" data-exec-mode="LIMIT"
-                    class="btn-exec-plan py-1.5 px-2.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-semibold transition flex items-center justify-center gap-1">
+            <button data-exec-plan="${plan.id}" data-exec-mode="LIMIT" ${isDeadPlan ? 'disabled' : ''}
+                    class="btn-exec-plan py-1.5 px-2.5 rounded-lg ${isDeadPlan ? 'bg-slate-800 text-slate-500 cursor-not-allowed' : 'bg-sky-600 hover:bg-sky-500 text-white'} text-[11px] font-semibold transition flex items-center justify-center gap-1">
               <span>⚡ 按计划限价模拟下单</span>
             </button>
-            <button data-exec-plan="${plan.id}" data-exec-mode="MARKET"
-                    class="btn-exec-plan py-1.5 px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-[11px] font-semibold transition flex items-center justify-center gap-1">
+            <button data-exec-plan="${plan.id}" data-exec-mode="MARKET" ${isDeadPlan ? 'disabled' : ''}
+                    class="btn-exec-plan py-1.5 px-2.5 rounded-lg ${isDeadPlan ? 'bg-slate-800/60 text-slate-600 cursor-not-allowed border border-slate-800' : 'bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200'} text-[11px] font-semibold transition flex items-center justify-center gap-1">
               <span>🚀 现价立即市价跟单</span>
             </button>
           </div>
@@ -2152,6 +2404,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
   fetchAnalysis();
   setInterval(fetchRealtimeQuote, 3000);
+  setInterval(() => {
+    if (state.data) checkPlanMonitor(state.data.latest_close);
+  }, 5000);
+  initPlanAlerts();
   initScannerEvents();
   initDcaEvents();
 });
@@ -2417,6 +2673,7 @@ async function fetchRealtimeQuote() {
       state.paperAccount = res.paper_account;
     }
 
+    checkPlanMonitor(res.price);
     updateSummaryCards();
     drawChart();
 

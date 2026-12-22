@@ -136,6 +136,7 @@ def _analyze_df(symbol: str, df_ohlc: pd.DataFrame, interval: str, swing_len: in
         liquidity_levels=liquidity_levels,
         sweeps=sweeps,
         htf_context=None,
+        interval=interval,
     )
     primary = plan_pack.get("primary_plan")
     bt = plan_pack.get("backtest", {})
@@ -177,6 +178,7 @@ def _analyze_df(symbol: str, df_ohlc: pd.DataFrame, interval: str, swing_len: in
         "rr_ratio": primary["rr_ratio"],
         "risk_pct": primary["risk_pct"],
         "estimated_win_rate": primary["estimated_win_rate"],
+        "plan_backtest": primary.get("plan_backtest"),
         "overall_wr_15": bt.get("overall_wr_15"),
         "fvg_wr_15": bt.get("fvg_wr_15"),
         "ifvg_wr_15": bt.get("ifvg_wr_15"),

@@ -15,6 +15,7 @@ from app.quotes import fetch_realtime_quote, reset_futu_quote_ctx
 from app.scanner import get_cached_scan, scan_sp500
 from app.dca import run_dca_analysis
 from app.strategy import run_smc_payload
+from app.valuation import run_valuation_analysis
 
 _STATE_LOCK = threading.Lock()
 
@@ -208,6 +209,40 @@ class SMCRequestHandler(BaseHTTPRequestHandler):
             try:
                 result = analyze_etf_zones(symbols)
                 self._send_json(result, 200)
+            except Exception as exc:
+                traceback.print_exc()
+                self._send_json({"ok": False, "error": str(exc)}, 500)
+            return
+
+
+        if path == "/api/valuation":
+            qs = parse_qs(parsed.query)
+            with _STATE_LOCK:
+                default_symbol = LAST_ANALYSIS_STATE.get("symbol", "NVDA")
+            symbol = qs.get("symbol", [default_symbol])[0].strip().upper() or default_symbol
+            def _opt_float(key):
+                raw = qs.get(key, [""])[0].strip()
+                if not raw:
+                    return None
+                v = float(raw)
+                return v / 100.0 if abs(v) > 1.0 else v
+            try:
+                wacc = _opt_float("wacc")
+                growth = _opt_float("growth")
+                term_g = _opt_float("term_g")
+            except (TypeError, ValueError):
+                self._send_json({"ok": False, "error": "无效的估值参数，请检查数字格式"}, 400)
+                return
+            force_refresh = qs.get("refresh", ["0"])[0] == "1"
+            try:
+                result = run_valuation_analysis(
+                    symbol=symbol,
+                    wacc_override=wacc,
+                    growth_override=growth,
+                    term_g_override=term_g,
+                    force_refresh=force_refresh,
+                )
+                self._send_json(result, 200 if result.get("ok") else 400)
             except Exception as exc:
                 traceback.print_exc()
                 self._send_json({"ok": False, "error": str(exc)}, 500)

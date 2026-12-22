@@ -2,6 +2,8 @@ import os
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
+import matplotlib
+matplotlib.use("Agg")
 import matplotlib.patches as patches
 import matplotlib.pyplot as plt
 import numpy as np

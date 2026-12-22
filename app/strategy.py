@@ -1,3 +1,4 @@
+import math
 import threading
 import time
 from typing import Dict, List, Optional, Tuple
@@ -170,6 +171,301 @@ def _simulate_zone_trade(
     return {"entered": entered, "win_15": hit_15, "win_20": hit_20, "r_res": round(0.75 - cost_r, 3) if hit_15 else None}
 
 
+def _wilson_ci(wins: int, samples: int, z: float = 1.96) -> Tuple[Optional[float], Optional[float]]:
+    """Wilson 95% 置信区间，避免小样本胜率出现虚高/过窄区间"""
+    if samples <= 0:
+        return None, None
+    p = wins / samples
+    denom = 1.0 + z * z / samples
+    center = (p + z * z / (2.0 * samples)) / denom
+    half = z * math.sqrt(p * (1.0 - p) / samples + z * z / (4.0 * samples * samples)) / denom
+    return round(max(0.0, center - half) * 100.0, 1), round(min(1.0, center + half) * 100.0, 1)
+
+
+def _simulate_plan_trade(
+    candles: list,
+    start_bar: int,
+    direction: str,
+    top: float,
+    bottom: float,
+    atr: float,
+    tp1_r: float,
+    tp2_r: float,
+    tp3_r: float,
+    max_hold_bars: int = 40,
+    cost_r: float = 0.05,
+) -> dict:
+    """按某套计划自身的止损/TP1/TP2/TP3 风险倍数回测历史同类型区间。
+    执行假设：50% 仓位在 TP1 止盈并推保本，25% 在 TP2，25% 在 TP3；
+    同根 K 线只处理一个目标，避免高估；未完成交易不计入样本。
+    """
+    e_low = min(top, bottom)
+    e_high = max(top, bottom)
+    entry_price = (e_low + e_high) / 2.0
+    pad = max((e_high - e_low) * 0.55, atr * 0.90)
+
+    if direction == "BULLISH":
+        sl = e_low - pad
+        risk_dist = max(entry_price - sl, atr * 0.35, 0.05)
+        tp1 = entry_price + risk_dist * tp1_r
+        tp2 = entry_price + risk_dist * tp2_r
+        tp3 = entry_price + risk_dist * tp3_r
+    else:
+        sl = e_high + pad
+        risk_dist = max(sl - entry_price, atr * 0.35, 0.05)
+        tp1 = entry_price - risk_dist * tp1_r
+        tp2 = entry_price - risk_dist * tp2_r
+        tp3 = entry_price - risk_dist * tp3_r
+
+    entered = False
+    entry_bar = -1
+    hit1 = hit2 = hit3 = False
+    active_sl = sl
+    realized_r = 0.0
+    open_weight = 1.0
+
+    def _finish(raw_r: float) -> dict:
+        return {
+            "entered": True,
+            "win_tp1": hit1,
+            "win_tp2": hit2,
+            "win_tp3": hit3,
+            "r_res": round(raw_r - cost_r, 3),
+        }
+
+    for j in range(start_bar + 1, len(candles)):
+        c = candles[j]
+        if not entered:
+            if c["low"] <= e_high and c["high"] >= e_low:
+                entered = True
+                entry_bar = j
+                if (direction == "BULLISH" and c["close"] <= sl) or (
+                    direction == "BEARISH" and c["close"] >= sl
+                ):
+                    return {
+                        "entered": True,
+                        "win_tp1": False,
+                        "win_tp2": False,
+                        "win_tp3": False,
+                        "r_res": round(-1.0 - cost_r, 3),
+                    }
+            continue
+
+        if direction == "BULLISH":
+            if c["low"] <= active_sl:
+                rem_r = 0.0 if hit1 else -1.0
+                return _finish(realized_r + open_weight * rem_r)
+            if not hit1 and c["high"] >= tp1:
+                hit1 = True
+                realized_r += 0.5 * tp1_r
+                open_weight = 0.5
+                active_sl = entry_price
+                if (j - entry_bar) >= max_hold_bars:
+                    close_r = (c["close"] - entry_price) / risk_dist
+                    return _finish(realized_r + open_weight * close_r)
+                continue
+            if hit1 and not hit2 and c["high"] >= tp2:
+                hit2 = True
+                realized_r += 0.25 * tp2_r
+                open_weight = 0.25
+                if (j - entry_bar) >= max_hold_bars:
+                    close_r = (c["close"] - entry_price) / risk_dist
+                    return _finish(realized_r + open_weight * close_r)
+                continue
+            if hit2 and not hit3 and c["high"] >= tp3:
+                hit3 = True
+                realized_r += 0.25 * tp3_r
+                open_weight = 0.0
+                return _finish(realized_r)
+        else:
+            if c["high"] >= active_sl:
+                rem_r = 0.0 if hit1 else -1.0
+                return _finish(realized_r + open_weight * rem_r)
+            if not hit1 and c["low"] <= tp1:
+                hit1 = True
+                realized_r += 0.5 * tp1_r
+                open_weight = 0.5
+                active_sl = entry_price
+                if (j - entry_bar) >= max_hold_bars:
+                    close_r = (entry_price - c["close"]) / risk_dist
+                    return _finish(realized_r + open_weight * close_r)
+                continue
+            if hit1 and not hit2 and c["low"] <= tp2:
+                hit2 = True
+                realized_r += 0.25 * tp2_r
+                open_weight = 0.25
+                if (j - entry_bar) >= max_hold_bars:
+                    close_r = (entry_price - c["close"]) / risk_dist
+                    return _finish(realized_r + open_weight * close_r)
+                continue
+            if hit2 and not hit3 and c["low"] <= tp3:
+                hit3 = True
+                realized_r += 0.25 * tp3_r
+                open_weight = 0.0
+                return _finish(realized_r)
+
+        if (j - entry_bar) >= max_hold_bars:
+            close_r = ((c["close"] - entry_price) / risk_dist) if direction == "BULLISH" else ((entry_price - c["close"]) / risk_dist)
+            if hit1:
+                return _finish(realized_r + open_weight * close_r)
+            close_r = max(-1.0, min(tp1_r, close_r))
+            return _finish(close_r)
+
+    if entered and hit1 and len(candles) > 0:
+        c = candles[-1]
+        close_r = ((c["close"] - entry_price) / risk_dist) if direction == "BULLISH" else ((entry_price - c["close"]) / risk_dist)
+        return _finish(realized_r + open_weight * close_r)
+    return {"entered": entered, "win_tp1": hit1, "win_tp2": hit2, "win_tp3": hit3, "r_res": None}
+
+
+def _evaluate_plan_history(plan: dict, fvgs: list, candles: list) -> dict:
+    """针对单套计划，按它自己的 TP1/TP2/TP3 与止损倍数回测历史同向同类型结构，输出样本量与置信区间"""
+    side = plan["side"]
+    direction = "BULLISH" if side == "LONG" else "BEARISH"
+    entry_price = max(float(plan["entry_optimal"]), 1e-4)
+    risk = max(abs(entry_price - float(plan["stop_loss"])), 1e-4)
+    tp1_r = max(abs(float(plan["tp1"]) - entry_price) / risk, 0.1)
+    tp2_r = max(abs(float(plan["tp2"]) - entry_price) / risk, tp1_r)
+    tp3_r = max(abs(float(plan["tp3"]) - entry_price) / risk, tp2_r)
+
+    source = str(plan.get("setup_source", ""))
+    fvg_zones = []
+    ifvg_zones = []
+    if "iFVG" in source:
+        archetype = "历史同向 iFVG 反转区间"
+        for f in fvgs:
+            if f.get("is_inverted") and f.get("inverted_index") is not None and f.get("ifvg_direction") == direction:
+                ifvg_zones.append((f["inverted_index"], f["top"], f["bottom"]))
+    elif "FVG" in source:
+        archetype = "历史同向 FVG 缺口区间"
+        for f in fvgs:
+            if f.get("direction") == direction:
+                fvg_zones.append((f["created_index"], f["top"], f["bottom"]))
+    else:
+        archetype = "历史同向 FVG/iFVG 区间（近似）"
+        for f in fvgs:
+            if f.get("is_inverted") and f.get("inverted_index") is not None and f.get("ifvg_direction") == direction:
+                ifvg_zones.append((f["inverted_index"], f["top"], f["bottom"]))
+            elif f.get("direction") == direction:
+                fvg_zones.append((f["created_index"], f["top"], f["bottom"]))
+    zones = fvg_zones + ifvg_zones
+
+    trades = []
+    for start_idx, top, bottom in zones:
+        if start_idx is None or start_idx < 1:
+            continue
+        zone_atr = _local_atr(candles, start_idx, window=14)
+        res = _simulate_plan_trade(
+            candles, start_idx, direction, top, bottom, zone_atr,
+            tp1_r=tp1_r, tp2_r=tp2_r, tp3_r=tp3_r,
+        )
+        if res["entered"] and res["r_res"] is not None:
+            trades.append(res)
+
+    samples = len(trades)
+    wins1 = sum(1 for t in trades if t["win_tp1"])
+    wins2 = sum(1 for t in trades if t["win_tp2"])
+    wins3 = sum(1 for t in trades if t["win_tp3"])
+    wr1 = round(wins1 / samples * 100.0, 1) if samples > 0 else None
+    wr2 = round(wins2 / samples * 100.0, 1) if samples > 0 else None
+    wr3 = round(wins3 / samples * 100.0, 1) if samples > 0 else None
+    ci_low, ci_high = _wilson_ci(wins1, samples)
+    expectancy_r = round(float(np.mean([t["r_res"] for t in trades])), 2) if samples > 0 else None
+    wr1_adj = _shrink_win_rate(wins1, samples, prior_wr=50.0, prior_k=6.0)
+
+    if samples == 0:
+        confidence_level, confidence_label = "none", "无历史样本"
+    elif samples < 10:
+        confidence_level, confidence_label = "low", "样本不足"
+    elif samples < 30 or (ci_high is not None and ci_low is not None and (ci_high - ci_low) > 25.0):
+        confidence_level, confidence_label = "medium", "参考"
+    else:
+        confidence_level, confidence_label = "high", "较可信"
+
+    return {
+        "archetype": archetype,
+        "samples": samples,
+        "wins_tp1": wins1,
+        "win_rate_tp1": wr1,
+        "win_rate_tp1_adj": wr1_adj,
+        "wins_tp2": wins2,
+        "win_rate_tp2": wr2,
+        "wins_tp3": wins3,
+        "win_rate_tp3": wr3,
+        "ci95_low": ci_low,
+        "ci95_high": ci_high,
+        "expectancy_r": expectancy_r,
+        "targets_r": {
+            "tp1": round(tp1_r, 2),
+            "tp2": round(tp2_r, 2),
+            "tp3": round(tp3_r, 2),
+        },
+        "confidence_level": confidence_level,
+        "confidence_label": confidence_label,
+        "note": "按本计划自身 TP1/TP2/TP3 与止损风险倍数回测同类型历史结构（50% TP1 推保本，25% TP2，25% TP3，含成本与超时）",
+    }
+
+
+def _plan_validity_seconds(interval: str) -> int:
+    bar_minutes = {"15m": 15, "1h": 60, "4h": 240, "1d": 1440, "1wk": 10080}.get(interval, 60)
+    valid_bars = {"15m": 16, "1h": 12, "4h": 10, "1d": 10, "1wk": 6}.get(interval, 12)
+    return bar_minutes * valid_bars * 60
+
+
+def _compute_plan_state(plan: dict, price: float, now_ts: float) -> dict:
+    """依据最新价与有效期计算计划当前状态：waiting / triggered / invalidated / expired"""
+    side = plan.get("side")
+    stop = float(plan.get("stop_loss", 0.0))
+    entry_low = float(plan.get("entry_low", 0.0))
+    entry_high = float(plan.get("entry_high", 0.0))
+    is_reversal = plan.get("id") == "plan_c"
+    if price > 0:
+        # Plan C 属于破位后的反转剧本，触发前价格通常位于止损位的另一侧，不能仅凭现价越过失控位就判失效
+        if not is_reversal and side == "LONG" and stop > 0 and price <= stop:
+            return {
+                "status": "invalidated",
+                "label": "计划已失效",
+                "reason": f"现价 ${price:.2f} 已跌破失效位 ${stop:.2f}",
+            }
+        if not is_reversal and side == "SHORT" and stop > 0 and price >= stop:
+            return {
+                "status": "invalidated",
+                "label": "计划已失效",
+                "reason": f"现价 ${price:.2f} 已突破失效位 ${stop:.2f}",
+            }
+        if entry_low <= price <= entry_high:
+            return {
+                "status": "triggered",
+                "label": "已进入入场区",
+                "reason": f"现价 ${price:.2f} 位于计划入场区 ${entry_low:.2f}-${entry_high:.2f}",
+            }
+    expires_at = float(plan.get("expires_at_ts", 0.0))
+    if expires_at > 0 and now_ts >= expires_at:
+        return {
+            "status": "expired",
+            "label": "计划已过期",
+            "reason": "有效期内价格未进入入场区",
+        }
+    return {
+        "status": "waiting",
+        "label": "等待触发",
+        "reason": "等待价格进入计划入场区",
+    }
+
+
+def _attach_plan_states(plans: list, latest_close: float, interval: str, now_ts: Optional[float] = None) -> None:
+    now_ts = int(time.time() if now_ts is None else now_ts)
+    validity_sec = _plan_validity_seconds(interval)
+    expires_at = now_ts + validity_sec
+    expires_label = time.strftime("%Y-%m-%d %H:%M", time.localtime(expires_at))
+    for plan in plans:
+        plan["created_at_ts"] = now_ts
+        plan["expires_at_ts"] = expires_at
+        plan["expires_at"] = expires_label
+        plan["valid_minutes"] = int(round(validity_sec / 60.0))
+        plan["state"] = _compute_plan_state(plan, latest_close, now_ts)
+
+
 def fetch_htf_context(symbol: str, interval: str, swing_len: int = 4) -> Optional[dict]:
     """获取高一级周期的 SMC 趋势与区间位置（带 3 分钟缓存，失败时返回 None）"""
     htf = HTF_MAP.get(interval)
@@ -333,6 +629,45 @@ def serialize_smc_analysis(analyzer: SMCAnalyzer, interval: str) -> tuple:
     return candles, swings, structures, fvgs, order_blocks, liquidity_levels, sweeps
 
 
+_BT_HISTORY_LOCK = threading.Lock()
+_BT_HISTORY_CACHE: Dict[Tuple[str, str, int, float], Tuple[float, list, list]] = {}
+_BT_HISTORY_TTL = 600.0
+
+# 回测窗口与图表展示窗口分离：图上看近段结构，统计用更长历史覆盖不同行情
+BACKTEST_PERIODS = {
+    "15m": "1mo",   # Yahoo 15m 约 60 天上限
+    "1h": "1y",
+    "4h": "2y",     # 4H 由 1H 合成，Yahoo 1H 最大约 730 天（2 年），无法拉 10 年
+    "1d": "10y",
+    "1wk": "10y",
+}
+
+
+def _get_extended_backtest_data(symbol: str, interval: str, swing_len: int, fvg_threshold: float):
+    """拉取更长历史并提取 FVG/iFVG 供回测使用（带 10 分钟内存缓存）；失败返回 None 由调用方回退到当前图表数据"""
+    cache_key = (symbol.upper(), interval, int(swing_len), round(float(fvg_threshold), 6))
+    now = time.time()
+    with _BT_HISTORY_LOCK:
+        cached = _BT_HISTORY_CACHE.get(cache_key)
+        if cached and (now - cached[0]) < _BT_HISTORY_TTL:
+            return cached[1], cached[2]
+
+    period = BACKTEST_PERIODS.get(interval)
+    if not period:
+        return None
+    df_bt = fetch_us_stock_data(ticker=symbol, period=period, interval=interval)
+    if df_bt is None or len(df_bt) < 40:
+        return None
+    bt_analyzer = SMCAnalyzer(df=df_bt, swing_length=swing_len, fvg_min_size_pct=fvg_threshold)
+    bt_analyzer.run_analysis()
+    bt_candles, _, _, bt_fvgs, *_ = serialize_smc_analysis(bt_analyzer, interval)
+    if len(bt_candles) < 40:
+        return None
+    with _BT_HISTORY_LOCK:
+        _BT_HISTORY_CACHE[cache_key] = (now, bt_candles, bt_fvgs)
+    return bt_candles, bt_fvgs
+
+
 def generate_trading_plan_and_stats(
     analyzer: SMCAnalyzer,
     candles: list,
@@ -343,6 +678,9 @@ def generate_trading_plan_and_stats(
     liquidity_levels: Optional[list] = None,
     sweeps: Optional[list] = None,
     htf_context: Optional[dict] = None,
+    interval: str = "4h",
+    backtest_candles: Optional[list] = None,
+    backtest_fvgs: Optional[list] = None,
 ) -> dict:
     """结合 SMC 市场结构、OB/FVG/iFVG 共振、流动性池、OTE 区间、MTF 共振与真实回测生成交易计划"""
     if len(candles) < 10:
@@ -356,21 +694,27 @@ def generate_trading_plan_and_stats(
     latest_close = candles[-1]["close"]
     atr = _local_atr(candles, len(candles) - 1, window=14)
 
-    # 1. 回测历史所有已结束交易的 FVG 与 iFVG 胜率（不含未来函数、含成本与超时退出）
+    if backtest_candles and backtest_fvgs is not None and len(backtest_candles) > len(candles):
+        bt_candles_eval, bt_fvgs_eval = backtest_candles, backtest_fvgs
+    else:
+        bt_candles_eval, bt_fvgs_eval = candles, fvgs
+    backtest_extended = bt_candles_eval is not candles
+
+    # 1. 回测历史所有已结束交易的 FVG 与 iFVG 胜率（优先使用更长的独立回测窗口，不含未来函数、含成本与超时退出）
     fvg_trades = []
     ifvg_trades = []
-    for f in fvgs:
-        fvg_atr = _local_atr(candles, f["created_index"], window=14)
-        res_fvg = _simulate_zone_trade(candles, f["created_index"], f["direction"], f["top"], f["bottom"], fvg_atr)
+    for f in bt_fvgs_eval:
+        fvg_atr = _local_atr(bt_candles_eval, f["created_index"], window=14)
+        res_fvg = _simulate_zone_trade(bt_candles_eval, f["created_index"], f["direction"], f["top"], f["bottom"], fvg_atr)
         if res_fvg["entered"] and res_fvg["r_res"] is not None:
-            res_fvg["trend_aligned"] = _is_trend_aligned(candles, f["created_index"], f["direction"])
+            res_fvg["trend_aligned"] = _is_trend_aligned(bt_candles_eval, f["created_index"], f["direction"])
             fvg_trades.append(res_fvg)
 
         if f["is_inverted"] and f["inverted_index"] is not None and f["ifvg_direction"]:
-            ifvg_atr = _local_atr(candles, f["inverted_index"], window=14)
-            res_ifvg = _simulate_zone_trade(candles, f["inverted_index"], f["ifvg_direction"], f["top"], f["bottom"], ifvg_atr)
+            ifvg_atr = _local_atr(bt_candles_eval, f["inverted_index"], window=14)
+            res_ifvg = _simulate_zone_trade(bt_candles_eval, f["inverted_index"], f["ifvg_direction"], f["top"], f["bottom"], ifvg_atr)
             if res_ifvg["entered"] and res_ifvg["r_res"] is not None:
-                res_ifvg["trend_aligned"] = _is_trend_aligned(candles, f["inverted_index"], f["ifvg_direction"])
+                res_ifvg["trend_aligned"] = _is_trend_aligned(bt_candles_eval, f["inverted_index"], f["ifvg_direction"])
                 ifvg_trades.append(res_ifvg)
 
     all_trades = fvg_trades + ifvg_trades
@@ -868,6 +1212,14 @@ def generate_trading_plan_and_stats(
         )
         plans.append(plan_c)
 
+    # 每套计划按自身 TP1/TP2/TP3 与止损倍数回测同类历史结构，并附加状态机所需有效期信息
+    for plan in plans:
+        plan_bt = _evaluate_plan_history(plan, bt_fvgs_eval, bt_candles_eval)
+        plan["plan_backtest"] = plan_bt
+        plan["estimated_win_rate"] = plan_bt["win_rate_tp1"]
+        plan["estimated_win_rate_adj"] = plan_bt["win_rate_tp1_adj"]
+    _attach_plan_states(plans, latest_close, interval)
+
     return {
         "market_bias": market_bias,
         "is_range_regime": is_range_regime,
@@ -889,6 +1241,10 @@ def generate_trading_plan_and_stats(
             "trend_filtered_samples": trend_filtered_samples,
             "trend_filtered_wr_15": trend_filtered_wr_15,
             "trend_filtered_expectancy_r": trend_filtered_expectancy_r,
+            "backtest_extended": backtest_extended,
+            "backtest_bars": len(bt_candles_eval),
+            "backtest_start": str(bt_candles_eval[0].get("time", ""))[:10] if bt_candles_eval else "",
+            "backtest_end": str(bt_candles_eval[-1].get("time", ""))[:10] if bt_candles_eval else "",
             "atr_sl_mult": 0.9,
             "cost_r": 0.05,
             "max_hold_bars": 40,
@@ -1245,6 +1601,16 @@ def run_smc_payload(symbol: str, interval: str, swing_length: int, min_fvg_pct: 
 
     htf_context = None if is_mock else fetch_htf_context(symbol, interval, swing_len=swing_len)
     direction_indicators = compute_direction_indicators(analyzer.df, analyzer.current_trend, fvgs=fvgs)
+    backtest_candles = None
+    backtest_fvgs = None
+    if not is_mock:
+        try:
+            extended_ctx = _get_extended_backtest_data(symbol, interval, swing_len, fvg_threshold)
+            if extended_ctx:
+                backtest_candles, backtest_fvgs = extended_ctx
+        except Exception:
+            # 拉取长历史失败时回退到当前图表窗口，不影响分析主流程
+            backtest_candles, backtest_fvgs = None, None
     trading_plan = generate_trading_plan_and_stats(
         analyzer=analyzer,
         candles=candles,
@@ -1255,6 +1621,9 @@ def run_smc_payload(symbol: str, interval: str, swing_length: int, min_fvg_pct: 
         liquidity_levels=liquidity_levels,
         sweeps=sweeps,
         htf_context=htf_context,
+        interval=interval,
+        backtest_candles=backtest_candles,
+        backtest_fvgs=backtest_fvgs,
     )
 
     if candles:

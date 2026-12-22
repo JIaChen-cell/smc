@@ -107,6 +107,15 @@
           <span>QQQM / SPY 定投区</span>
         </button>
 
+        <button id="btnOpenValuation"
+                class="px-3.5 py-2 rounded-xl bg-indigo-600/90 hover:bg-indigo-500 active:scale-[0.99] text-white text-xs font-semibold shadow-lg shadow-indigo-600/20 flex items-center gap-1.5 transition cursor-pointer"
+                title="华尔街多模型估值 (DCF / Forward PE / EV/EBITDA / 一致目标价 / 财务质量排雷)">
+          <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M9 17v-6m4 6V7m4 10v-3M4 19h16"/>
+          </svg>
+          <span>华尔街估值</span>
+        </button>
+
         <button id="btnSavePng"
                 class="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-medium flex items-center gap-1.5 transition cursor-pointer"
                 title="保存高清静态图表到本地 smc_charts 目录">
@@ -259,7 +268,10 @@
         </button>
       </div>
 
-      <p id="panelHint" class="text-[11px] text-slate-500 mb-2.5">🎯 点击任意交易计划卡片，即可在左侧 K 线图中实时预览该计划的入场/止损/止盈点位。</p>
+      <div class="flex items-start justify-between gap-2 mb-2.5">
+        <p id="panelHint" class="text-[11px] text-slate-500 leading-snug">🎯 点击任意交易计划卡片，即可在左侧 K 线图中实时预览该计划的入场/止损/止盈点位。</p>
+        <button id="btnPlanAlert" type="button" class="shrink-0 px-2.5 py-1 rounded-lg text-[10px] font-semibold border bg-slate-800 text-slate-300 border-slate-700 hover:bg-slate-700 transition cursor-pointer">🔔 开启到价提醒</button>
+      </div>
 
       <div id="panelContent" class="flex-1 overflow-y-auto space-y-2.5 pr-1">
         <div class="text-center py-12 text-xs text-slate-500">正在加载分析数据...</div>
@@ -523,7 +535,54 @@
     </div>
   </div>
 
+  <!-- 华尔街多模型估值弹窗 -->
+  <div id="valuationModal" class="fixed inset-0 z-40 hidden bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="w-full max-w-6xl max-h-[90vh] bg-slate-900 border border-slate-700/80 rounded-2xl shadow-2xl flex flex-col overflow-hidden">
+      <div class="px-5 py-3.5 border-b border-slate-800 flex items-center justify-between gap-3 bg-slate-900/95">
+        <div>
+          <h2 class="text-sm sm:text-base font-bold text-white flex items-center gap-2">
+            <span>华尔街多模型估值工作台</span>
+            <span id="valBadge" class="px-2 py-0.5 rounded-full text-[11px] font-medium bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">待测算</span>
+          </h2>
+          <p id="valMeta" class="text-[11px] text-slate-400 mt-0.5">Football Field（DCF + Forward P/E + EV/EBITDA + 分析师一致目标价）与财务质量排雷</p>
+        </div>
+        <button id="btnCloseValuation" class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-xs transition cursor-pointer">关闭</button>
+      </div>
+
+      <div class="px-5 py-3 border-b border-slate-800/90 bg-slate-950/60 flex flex-wrap items-center gap-3 text-xs">
+        <label class="flex items-center gap-1.5 text-slate-300">
+          <span class="text-slate-400">标的</span>
+          <input id="valSymbol" type="text" value="NVDA" class="w-20 bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-xs font-bold text-white uppercase text-center font-mono-num focus:outline-none focus:border-indigo-500" />
+        </label>
+        <label class="flex items-center gap-1.5 text-slate-300" title="加权平均资本成本 (折现率)">
+          <span class="text-slate-400">WACC%</span>
+          <input id="valWacc" type="number" step="0.5" min="5" max="18" placeholder="自动" class="w-16 bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-xs text-white text-center font-mono-num focus:outline-none focus:border-indigo-500" />
+        </label>
+        <label class="flex items-center gap-1.5 text-slate-300" title="DCF 第一阶段 5 年初始增速">
+          <span class="text-slate-400">5年增速%</span>
+          <input id="valGrowth" type="number" step="1" min="-10" max="45" placeholder="自动" class="w-16 bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-xs text-white text-center font-mono-num focus:outline-none focus:border-indigo-500" />
+        </label>
+        <label class="flex items-center gap-1.5 text-slate-300" title="永续增长率 g">
+          <span class="text-slate-400">永续 g%</span>
+          <input id="valTermG" type="number" step="0.5" min="1" max="4.5" placeholder="3.0" class="w-16 bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-xs text-white text-center font-mono-num focus:outline-none focus:border-indigo-500" />
+        </label>
+        <button id="btnRunValuation" class="ml-auto px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-semibold flex items-center gap-1.5 transition cursor-pointer">
+          <svg id="valSpinner" class="w-3.5 h-3.5 hidden animate-spin" fill="none" viewBox="0 0 24 24">
+            <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+            <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z"></path>
+          </svg>
+          <span>重新测算</span>
+        </button>
+      </div>
+
+      <div id="valContent" class="flex-1 overflow-auto p-4 space-y-4">
+        <div class="py-12 text-center text-xs text-slate-500">点击打开后自动拉取基本面数据并测算估值区间...</div>
+      </div>
+    </div>
+  </div>
+
   <script src="/static/app.js"></script>
   <script src="/static/etf.js"></script>
+  <script src="/static/valuation.js"></script>
 </body>
 </html>
