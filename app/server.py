@@ -16,6 +16,7 @@ from app.scanner import get_cached_scan, scan_sp500
 from app.dca import run_dca_analysis
 from app.strategy import run_smc_payload
 from app.valuation import run_valuation_analysis
+from app.market_checkup import run_market_checkup
 
 _STATE_LOCK = threading.Lock()
 
@@ -243,6 +244,17 @@ class SMCRequestHandler(BaseHTTPRequestHandler):
                     force_refresh=force_refresh,
                 )
                 self._send_json(result, 200 if result.get("ok") else 400)
+            except Exception as exc:
+                traceback.print_exc()
+                self._send_json({"ok": False, "error": str(exc)}, 500)
+            return
+
+        if path == "/api/market_checkup":
+            qs = parse_qs(parsed.query)
+            force_refresh = qs.get("refresh", ["0"])[0] == "1"
+            try:
+                result = run_market_checkup(force_refresh=force_refresh)
+                self._send_json(result, 200 if result.get("ok") else 500)
             except Exception as exc:
                 traceback.print_exc()
                 self._send_json({"ok": False, "error": str(exc)}, 500)
