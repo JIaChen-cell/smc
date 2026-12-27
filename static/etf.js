@@ -1,14 +1,35 @@
 (() => {
-  const modal = document.getElementById("etfModal");
-  const btnOpen = document.getElementById("btnOpenEtf");
-  const btnClose = document.getElementById("btnCloseEtf");
+  const modal = document.getElementById("dcaModal");
+  const tabBtnDca = document.getElementById("tabBtnDcaMain");
+  const tabBtnEtf = document.getElementById("tabBtnEtfZones");
+  const panelDca = document.getElementById("dcaTabPanel");
+  const panelEtf = document.getElementById("etfTabPanel");
   const btnRefresh = document.getElementById("btnRefreshEtf");
   const spinner = document.getElementById("etfSpinner");
   const body = document.getElementById("etfContent");
   const badge = document.getElementById("etfBadge");
   const meta = document.getElementById("etfMeta");
+  let loadedOnce = false;
 
-  if (!modal || !btnOpen || !body) return;
+  if (!modal || !tabBtnEtf || !panelEtf || !body) return;
+
+  function setTab(tab) {
+    const isEtf = tab === "etf";
+    if (panelDca) panelDca.classList.toggle("hidden", isEtf);
+    panelEtf.classList.toggle("hidden", !isEtf);
+    if (tabBtnDca) {
+      tabBtnDca.className = isEtf
+        ? "px-3 py-1.5 rounded-lg bg-slate-800 text-slate-300 hover:text-white font-medium transition cursor-pointer"
+        : "px-3 py-1.5 rounded-lg bg-emerald-600 text-white font-semibold transition cursor-pointer";
+    }
+    tabBtnEtf.className = isEtf
+      ? "px-3 py-1.5 rounded-lg bg-emerald-600 text-white font-semibold transition cursor-pointer"
+      : "px-3 py-1.5 rounded-lg bg-slate-800 text-slate-300 hover:text-white font-medium transition cursor-pointer";
+    if (isEtf && !loadedOnce) {
+      loadedOnce = true;
+      loadEtfZones();
+    }
+  }
 
   const COLOR_MAP = {
     sky: "bg-sky-500/15 text-sky-300 border-sky-500/35",
@@ -229,13 +250,14 @@
     }
   }
 
-  btnOpen.addEventListener("click", () => {
-    modal.classList.remove("hidden");
+  if (tabBtnDca) tabBtnDca.addEventListener("click", () => setTab("dca"));
+  tabBtnEtf.addEventListener("click", () => setTab("etf"));
+  const btnOpenMerged = document.getElementById("btnOpenDca");
+  if (btnOpenMerged) {
+    btnOpenMerged.addEventListener("click", () => setTab("dca"));
+  }
+  if (btnRefresh) btnRefresh.addEventListener("click", () => {
+    loadedOnce = true;
     loadEtfZones();
-  });
-  btnClose.addEventListener("click", () => modal.classList.add("hidden"));
-  btnRefresh.addEventListener("click", loadEtfZones);
-  modal.addEventListener("click", (e) => {
-    if (e.target === modal) modal.classList.add("hidden");
   });
 })();

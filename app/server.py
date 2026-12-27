@@ -17,6 +17,7 @@ from app.dca import run_dca_analysis
 from app.strategy import run_smc_payload
 from app.valuation import run_valuation_analysis
 from app.market_checkup import run_market_checkup
+from app.outlook import run_outlook_analysis
 
 _STATE_LOCK = threading.Lock()
 
@@ -255,6 +256,29 @@ class SMCRequestHandler(BaseHTTPRequestHandler):
             try:
                 result = run_market_checkup(force_refresh=force_refresh)
                 self._send_json(result, 200 if result.get("ok") else 500)
+            except Exception as exc:
+                traceback.print_exc()
+                self._send_json({"ok": False, "error": str(exc)}, 500)
+            return
+
+        if path == "/api/outlook":
+            qs = parse_qs(parsed.query)
+            symbol = qs.get("symbol", ["SPY"])[0].strip().upper() or "SPY"
+            scope = qs.get("scope", ["both"])[0].strip() or "both"
+            review = qs.get("review", ["1m"])[0].strip() or "1m"
+            horizon = qs.get("horizon", ["1m"])[0].strip() or "1m"
+            force_refresh = qs.get("refresh", ["0"])[0] == "1"
+            try:
+                result = run_outlook_analysis(
+                    symbol=symbol,
+                    scope=scope,
+                    review=review,
+                    horizon=horizon,
+                    force_refresh=force_refresh,
+                )
+                self._send_json(result, 200 if result.get("ok") else 500)
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, 400)
             except Exception as exc:
                 traceback.print_exc()
                 self._send_json({"ok": False, "error": str(exc)}, 500)

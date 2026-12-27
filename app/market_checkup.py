@@ -1,7 +1,7 @@
 import math
 import threading
 import time
-from datetime import datetime
+from datetime import date, datetime
 from typing import Dict, List, Optional, Tuple
 
 import pandas as pd
@@ -27,6 +27,40 @@ SECTOR_ETFS: List[Tuple[str, str, str]] = [
     ("XLRE", "房地产", "defensive"),
 ]
 
+MACRO_AUX_SYMBOLS: List[Tuple[str, str]] = [
+    ("DX-Y.NYB", "美元指数"),
+    ("GLD", "黄金 ETF"),
+    ("TLT", "20Y+美债"),
+]
+
+EARNINGS_WATCHLIST = ("NVDA", "AAPL", "MSFT", "META", "AMZN", "GOOGL", "MU", "AMD")
+
+_NOISE_KEYWORDS = [
+    "ira ", "ira?", "withdrawal", "retirement", "zoomer", "mortgage",
+    "credit card", "social security", "401(k)", "401k", "roth",
+    "tax refund", "estate planning", "annuity", "student loan",
+    "budgeting", "divorce", "how to retire", "wealthy",
+]
+
+_TOPIC_RULES: List[Tuple[str, List[str]]] = [
+    ("美联储/利率", ["fed", "fomc", "powell", "rate", "cut", "hike", "yield", "treasury"]),
+    ("通胀/宏观", ["cpi", "pce", "inflation", "payroll", "jobs", "gdp", "economy", "economic"]),
+    ("关税/出口", ["tariff", "export", "ban", "sanction", "china", "trade", "restriction", "bill"]),
+    ("AI/芯片", ["ai", "chip", "semiconductor", "nvidia", "nvda", "amd", "micron", "mu", "tsmc", "gpu"]),
+    ("财报/业绩", ["earnings", "revenue", "guidance", "forecast", "quarter", "profit", "miss", "beat"]),
+    ("科技巨头", ["apple", "aapl", "microsoft", "msft", "meta", "google", "googl", "amazon", "amzn", "tesla", "tsla"]),
+    ("大盘/指数", ["spy", "qqq", "s&p", "nasdaq", "dow", "stock", "market", "rally", "selloff"]),
+]
+
+_BULL_CUES = [
+    "surge", "rally", "jump", "soar", "beat", "upgrade", "bull", "gain",
+    "rise", "record", "boom", "grow", "strong", "optimis", "buy",
+]
+_BEAR_CUES = [
+    "drop", "fall", "plunge", "slump", "downgrade", "bear", "fear", "risk",
+    "ban", "tariff", "cut", "miss", "loss", "crash", "selloff", "warn", "concern",
+]
+
 
 def _safe_float(val, default: float = 0.0) -> float:
     try:
@@ -48,7 +82,7 @@ def _fetch_history(symbol: str, period: str = "1y") -> pd.DataFrame:
 
 
 def _detect_recent_fvgs(df: pd.DataFrame, max_per_side: int = 2) -> Dict[str, List[dict]]:
-    """无未来函数扫描日线未完全回补的看涨/看跌 FVG 区间"""
+    """无未来函数扫描日线未完全回补的看涨/看跌 FVG 区间，并标记现价是否处于缺口内"""
     if df is None or len(df) < 10:
         return {"bullish": [], "bearish": []}
 
@@ -80,13 +114,15 @@ def _detect_recent_fvgs(df: pd.DataFrame, max_per_side: int = 2) -> Dict[str, Li
                         mitigated = True
                         break
                 if not mitigated and latest_close >= c0_high:
+                    in_zone = c0_high <= latest_close <= c2_low
                     bull_zones.append({
                         "low": round(c0_high, 2),
                         "high": round(c2_low, 2),
                         "mid": round((c0_high + c2_low) / 2.0, 2),
                         "gap_pct": round(gap_pct, 2),
                         "date": dt_str,
-                        "dist_pct": round((c2_low - latest_close) / latest_close * 100.0, 2),
+                        "dist_pct": 0.0 if in_zone else round((c2_low - latest_close) / latest_close * 100.0, 2),
+                        "in_zone": in_zone,
                     })
 
         # 看跌 FVG: high[i] < low[i-2]
@@ -99,25 +135,134 @@ def _detect_recent_fvgs(df: pd.DataFrame, max_per_side: int = 2) -> Dict[str, Li
                         mitigated = True
                         break
                 if not mitigated and latest_close <= c0_low:
+                    in_zone = c2_high <= latest_close <= c0_low
                     bear_zones.append({
                         "low": round(c2_high, 2),
                         "high": round(c0_low, 2),
                         "mid": round((c2_high + c0_low) / 2.0, 2),
                         "gap_pct": round(gap_pct, 2),
                         "date": dt_str,
-                        "dist_pct": round((c2_high - latest_close) / latest_close * 100.0, 2),
+                        "dist_pct": 0.0 if in_zone else round((c2_high - latest_close) / latest_close * 100.0, 2),
+                        "in_zone": in_zone,
                     })
 
-    bull_zones.sort(key=lambda z: abs(z["dist_pct"]))
-    bear_zones.sort(key=lambda z: abs(z["dist_pct"]))
+    bull_zones.sort(key=lambda z: (0 if z["in_zone"] else 1, abs(z["dist_pct"])))
+    bear_zones.sort(key=lambda z: (0 if z["in_zone"] else 1, abs(z["dist_pct"])))
     return {
         "bullish": bull_zones[:max_per_side],
         "bearish": bear_zones[:max_per_side],
     }
 
 
+def _fetch_macro_aux() -> List[dict]:
+    aux: List[dict] = []
+    for sym, label in MACRO_AUX_SYMBOLS:
+        df = _fetch_history(sym, period="1mo")
+        if df.empty or len(df) < 2:
+            continue
+        closes = df["Close"].dropna()
+        if len(closes) < 2:
+            continue
+        latest = _safe_float(closes.iloc[-1])
+        prev = _safe_float(closes.iloc[-2])
+        d5 = _safe_float(closes.iloc[-6]) if len(closes) >= 6 else _safe_float(closes.iloc[0])
+        chg_1d = round((latest - prev) / prev * 100.0, 2) if prev > 0 else 0.0
+        chg_5d = round((latest - d5) / d5 * 100.0, 2) if d5 > 0 else 0.0
+        aux.append({
+            "symbol": sym,
+            "name": label,
+            "price": round(latest, 2),
+            "chg_1d": chg_1d,
+            "chg_5d": chg_5d,
+        })
+    return aux
+
+
+_MACRO_TOPIC_RULES: List[Tuple[str, List[str]]] = [
+    ("美联储/利率", ["fed", "fomc", "powell", "rate", "cut", "hike", "hawkish", "dovish", "central bank"]),
+    ("通胀/CPI", ["cpi", "pce", "inflation", "price index"]),
+    ("就业/非农", ["payroll", "jobs", "nfp", "unemployment", "labor"]),
+    ("美债/收益率", ["treasury", "yield", "10-year", "bond"]),
+    ("经济/关税", ["gdp", "economy", "economic", "tariff", "recession"]),
+]
+
+
+def _fetch_macro_headlines() -> Tuple[List[dict], str]:
+    """自动抓取近期宏观数据与美联储相关动态（基于 yfinance，无需额外 RSS）"""
+    items: List[dict] = []
+    seen_titles = set()
+    macro_kws = [
+        "fed", "fomc", "powell", "rate", "cut", "hike", "cpi", "pce",
+        "inflation", "payroll", "jobs", "nfp", "unemployment", "gdp",
+        "treasury", "yield", "bond", "hawkish", "dovish", "economy",
+    ]
+    for q in ("Federal Reserve interest rate", "CPI inflation jobs report", "US Treasury yield"):
+        try:
+            res = yf.Search(q, news_count=6)
+            found = getattr(res, "news", None) or []
+            for entry in found:
+                parsed = _extract_news_item(entry, "MACRO", macro_kws, seen_titles)
+                if parsed and parsed.get("is_key"):
+                    items.append(parsed)
+        except Exception as exc:
+            print(f"[market_checkup] macro Search({q}) error: {exc}")
+        if len(items) >= 8:
+            break
+
+    if len(items) < 3:
+        for sym in ("^TNX", "TLT"):
+            try:
+                raw_news = yf.Ticker(sym).news or []
+            except Exception as exc:
+                print(f"[market_checkup] macro Ticker({sym}).news error: {exc}")
+                raw_news = []
+            for entry in raw_news:
+                parsed = _extract_news_item(entry, "MACRO", macro_kws, seen_titles)
+                if parsed and parsed.get("is_key"):
+                    items.append(parsed)
+            if len(items) >= 6:
+                break
+
+    topic_counts: Dict[str, int] = {}
+    hawk_cnt = 0
+    dove_cnt = 0
+    for it in items:
+        t_low = str(it.get("title") or "").lower()
+        tags: List[str] = []
+        for zh_name, kws in _MACRO_TOPIC_RULES:
+            if any(kw in t_low for kw in kws):
+                tags.append(zh_name)
+                topic_counts[zh_name] = topic_counts.get(zh_name, 0) + 1
+        it["zh_tags"] = tags[:2] if tags else ["宏观动态"]
+        if any(w in t_low for w in ("hike", "hawkish", "hot", "surge", "jump", "above", "sticky", "higher for longer")):
+            it["macro_tone"] = "tight"
+            hawk_cnt += 1
+        elif any(w in t_low for w in ("cut", "dovish", "cool", "soft", "ease", "slow", "below")):
+            it["macro_tone"] = "easy"
+            dove_cnt += 1
+        else:
+            it["macro_tone"] = "neutral"
+
+    top_items = items[:4]
+    if not top_items:
+        return [], ""
+
+    topics_sorted = sorted(topic_counts.items(), key=lambda x: x[1], reverse=True)[:3]
+    topic_txt = "、".join(f"{name}({cnt}条)" for name, cnt in topics_sorted) if topics_sorted else "宏观动态"
+    if hawk_cnt > dove_cnt:
+        tone_txt = "偏紧/偏鹰"
+    elif dove_cnt > hawk_cnt:
+        tone_txt = "偏松/偏鸽"
+    else:
+        tone_txt = "中性观望"
+    note_auto = f"自动抓取 · 焦点：{topic_txt}（{tone_txt}）"
+    return top_items, note_auto
+
+
 def _analyze_macro() -> dict:
     df = _fetch_history("^TNX", period="3mo")
+    aux = _fetch_macro_aux()
+    macro_headlines, macro_note_auto = _fetch_macro_headlines()
     if df.empty:
         return {
             "ok": False,
@@ -129,6 +274,7 @@ def _analyze_macro() -> dict:
             "label": "数据暂不可用",
             "tone": "neutral",
             "hint": "未能拉取 10Y 美债收益率，可结合本周 CPI/PCE/非农及美联储官员表态手动判断。",
+            "aux": aux,
         }
 
     closes = df["Close"].dropna()
@@ -169,6 +315,9 @@ def _analyze_macro() -> dict:
         "label": label,
         "tone": tone,
         "hint": hint,
+        "aux": aux,
+        "headlines": macro_headlines,
+        "macro_note_auto": macro_note_auto,
     }
 
 
@@ -227,6 +376,18 @@ def _analyze_vix() -> dict:
     }
 
 
+def _drawdown_tier(drawdown_pct: float) -> str:
+    if drawdown_pct <= -20.0:
+        return "已入 -20% 深度档"
+    if drawdown_pct <= -15.0:
+        return "已入 -15% 强化档"
+    if drawdown_pct <= -10.0:
+        return "已入 -10% 加仓档"
+    if drawdown_pct <= -5.0:
+        return "已入 -5% 关注档"
+    return "高位常规区"
+
+
 def _analyze_index(symbol: str) -> dict:
     df = _fetch_history(symbol, period="1y")
     if df.empty or len(df) < 20:
@@ -275,6 +436,7 @@ def _analyze_index(symbol: str) -> dict:
         "high_52w": round(high_52w, 2),
         "low_52w": round(low_52w, 2),
         "drawdown_pct": drawdown_pct,
+        "drawdown_tier": _drawdown_tier(drawdown_pct),
         "ma20": round(ma20, 2),
         "ma50": round(ma50, 2),
         "ma200": round(ma200, 2) if ma200 is not None else None,
@@ -284,6 +446,21 @@ def _analyze_index(symbol: str) -> dict:
         "fvg_bullish": fvgs["bullish"],
         "fvg_bearish": fvgs["bearish"],
     }
+
+
+def _classify_sector_style(leaders: List[dict]) -> str:
+    if not leaders:
+        return "暂无法判断板块风格"
+    off_cnt = sum(1 for r in leaders if r["style"] == "offensive")
+    cyc_cnt = sum(1 for r in leaders if r["style"] == "cyclical")
+    def_cnt = sum(1 for r in leaders if r["style"] == "defensive")
+    if off_cnt >= 2:
+        return "进攻/AI科技成长带队"
+    if cyc_cnt >= 2:
+        return "周期/能源金融接力补涨"
+    if def_cnt >= 2:
+        return "防御板块占优/避险情绪升温"
+    return "板块轮动均衡/高低切换"
 
 
 def _analyze_sectors() -> dict:
@@ -339,29 +516,18 @@ def _analyze_sectors() -> dict:
         })
 
     rows.sort(key=lambda r: r["chg_1d"], reverse=True)
-
     leaders = rows[:3]
     laggards = list(reversed(rows[-3:])) if len(rows) >= 3 else []
 
-    style_summary = "暂无法判断板块风格"
-    if leaders:
-        off_cnt = sum(1 for r in leaders if r["style"] == "offensive")
-        cyc_cnt = sum(1 for r in leaders if r["style"] == "cyclical")
-        def_cnt = sum(1 for r in leaders if r["style"] == "defensive")
-        if off_cnt >= 2:
-            style_summary = "进攻/AI科技成长带队"
-        elif cyc_cnt >= 2:
-            style_summary = "周期/能源金融接力补涨"
-        elif def_cnt >= 2:
-            style_summary = "防御板块占优/避险情绪升温"
-        else:
-            style_summary = "板块轮动均衡/高低切换"
+    rows_5d = sorted(rows, key=lambda r: r["chg_5d"], reverse=True)
+    style_5d = _classify_sector_style(rows_5d[:3])
 
     return {
         "rows": rows,
         "leaders": leaders,
         "laggards": laggards,
-        "style_summary": style_summary,
+        "style_summary": _classify_sector_style(leaders),
+        "style_summary_5d": style_5d,
     }
 
 
@@ -372,6 +538,11 @@ def _extract_news_item(entry: dict, default_sym: str, keywords: List[str], seen_
     title = str(content.get("title") or "").strip()
     if not title or title.lower() in seen_titles:
         return None
+
+    t_low = title.lower()
+    if any(bad in t_low for bad in _NOISE_KEYWORDS):
+        return None
+
     if isinstance(content.get("provider"), dict):
         publisher = str(content["provider"].get("displayName") or "")
     else:
@@ -389,7 +560,7 @@ def _extract_news_item(entry: dict, default_sym: str, keywords: List[str], seen_
     elif isinstance(pub_raw, str) and len(pub_raw) >= 10:
         pub_str = pub_raw[:16].replace("T", " ")
 
-    is_key = any(k in title.lower() for k in keywords)
+    is_key = any(k in t_low for k in keywords)
     seen_titles.add(title.lower())
     return {
         "symbol": default_sym,
@@ -401,18 +572,21 @@ def _extract_news_item(entry: dict, default_sym: str, keywords: List[str], seen_
     }
 
 
-def _fetch_catalysts() -> List[dict]:
+def _fetch_catalysts() -> Tuple[List[dict], str]:
     items: List[dict] = []
     seen_titles = set()
+    sources_used: List[str] = []
     keywords = [
         "fed", "fomc", "cpi", "pce", "tariff", "export", "chip", "china",
         "earnings", "nvidia", "apple", "microsoft", "treasury", "yield",
         "powell", "payroll", "jobs", "inflation", "ai", "semiconductor",
-        "stock", "market", "rate", "cut", "economy",
+        "stock", "market", "rate", "cut", "economy", "rally", "selloff",
     ]
     for sym in ("SPY", "QQQ", "NVDA", "AAPL", "MSFT"):
         try:
             raw_news = yf.Ticker(sym).news or []
+            if raw_news and "Ticker.news" not in sources_used:
+                sources_used.append("Ticker.news")
         except Exception as exc:
             print(f"[market_checkup] Ticker({sym}).news error: {exc}")
             raw_news = []
@@ -420,14 +594,17 @@ def _fetch_catalysts() -> List[dict]:
             parsed = _extract_news_item(entry, sym, keywords, seen_titles)
             if parsed:
                 items.append(parsed)
-        if len(items) >= 12:
+        if len(items) >= 14:
             break
 
     if len(items) < 4:
         for q, tag in (("stock market", "MKT"), ("Federal Reserve", "MACRO"), ("NVIDIA", "NVDA")):
             try:
                 res = yf.Search(q, news_count=6)
-                for entry in (getattr(res, "news", None) or []):
+                found = getattr(res, "news", None) or []
+                if found and "Search" not in sources_used:
+                    sources_used.append("Search")
+                for entry in found:
                     parsed = _extract_news_item(entry, tag, keywords, seen_titles)
                     if parsed:
                         items.append(parsed)
@@ -435,27 +612,54 @@ def _fetch_catalysts() -> List[dict]:
                 print(f"[market_checkup] Search({q}).news error: {exc}")
 
     items.sort(key=lambda x: (0 if x["is_key"] else 1))
-    return items[:8]
+    src_label = "+".join(sources_used) if sources_used else "empty"
+    return items[:8], src_label
 
 
-_TOPIC_RULES: List[Tuple[str, List[str]]] = [
-    ("美联储/利率", ["fed", "fomc", "powell", "rate", "cut", "hike", "yield", "treasury"]),
-    ("通胀/宏观", ["cpi", "pce", "inflation", "payroll", "jobs", "gdp", "economy", "economic"]),
-    ("关税/出口", ["tariff", "export", "ban", "sanction", "china", "trade", "restriction", "bill"]),
-    ("AI/芯片", ["ai", "chip", "semiconductor", "nvidia", "nvda", "amd", "micron", "mu", "tsmc", "gpu"]),
-    ("财报/业绩", ["earnings", "revenue", "guidance", "forecast", "quarter", "profit", "miss", "beat"]),
-    ("科技巨头", ["apple", "aapl", "microsoft", "msft", "meta", "google", "googl", "amazon", "amzn", "tesla", "tsla"]),
-    ("大盘/指数", ["spy", "qqq", "s&p", "nasdaq", "dow", "stock", "market", "rally", "selloff"]),
-]
-
-_BULL_CUES = [
-    "surge", "rally", "jump", "soar", "beat", "upgrade", "bull", "gain",
-    "rise", "record", "boom", "grow", "strong", "optimis", "buy",
-]
-_BEAR_CUES = [
-    "drop", "fall", "plunge", "slump", "downgrade", "bear", "fear", "risk",
-    "ban", "tariff", "cut", "miss", "loss", "crash", "selloff", "warn", "concern",
-]
+def _fetch_upcoming_earnings() -> List[dict]:
+    today = date.today()
+    out: List[dict] = []
+    for sym in EARNINGS_WATCHLIST:
+        try:
+            cal = yf.Ticker(sym).calendar
+            if not cal:
+                continue
+            raw_dates = None
+            if isinstance(cal, dict):
+                raw_dates = cal.get("Earnings Date")
+            elif hasattr(cal, "loc") and "Earnings Date" in getattr(cal, "index", []):
+                raw_dates = cal.loc["Earnings Date"].tolist()
+            if not raw_dates:
+                continue
+            if not isinstance(raw_dates, (list, tuple)):
+                raw_dates = [raw_dates]
+            first_dt = None
+            for d in raw_dates:
+                if isinstance(d, datetime):
+                    dd = d.date()
+                elif isinstance(d, date):
+                    dd = d
+                else:
+                    try:
+                        dd = datetime.strptime(str(d)[:10], "%Y-%m-%d").date()
+                    except Exception:
+                        continue
+                days_away = (dd - today).days
+                if 0 <= days_away <= 60:
+                    first_dt = (dd, days_away)
+                    break
+            if first_dt:
+                dd, days_away = first_dt
+                out.append({
+                    "symbol": sym,
+                    "date": dd.strftime("%m-%d"),
+                    "full_date": dd.isoformat(),
+                    "days_away": days_away,
+                })
+        except Exception:
+            continue
+    out.sort(key=lambda x: x["days_away"])
+    return out[:6]
 
 
 def _annotate_and_summarize_catalysts(items: List[dict]) -> dict:
@@ -508,9 +712,9 @@ def _annotate_and_summarize_catalysts(items: List[dict]) -> dict:
 
     if top_topics:
         topic_txt = "、".join(f"{t['name']}({t['count']}条)" for t in top_topics[:3])
-        summary_text = f"共抓到 {len(items)} 条近期新闻，焦点集中在【{topic_txt}】；"
+        summary_text = f"共精选 {len(items)} 条有效新闻（已过滤理财水文），焦点集中在【{topic_txt}】；"
     else:
-        summary_text = f"共抓到 {len(items)} 条近期市场新闻；"
+        summary_text = f"共精选 {len(items)} 条近期市场新闻；"
 
     summary_text += f"标题情绪偏多 {bull_count} 条 / 偏空 {bear_count} 条，整体【{tone_label}】。"
 
@@ -533,6 +737,23 @@ def _annotate_and_summarize_catalysts(items: List[dict]) -> dict:
     }
 
 
+def _format_index_wait(idx: dict) -> str:
+    if not idx or not idx.get("ok"):
+        return ""
+    sym = idx.get("symbol", "")
+    bulls = idx.get("fvg_bullish") or []
+    bears = idx.get("fvg_bearish") or []
+    if bears and bears[0].get("in_zone"):
+        r0 = bears[0]
+        return f"{sym} 突破阻力 FVG ${r0['low']:.2f}–${r0['high']:.2f}"
+    if bulls:
+        b0 = bulls[0]
+        if b0.get("in_zone"):
+            return f"{sym} 在支撑 FVG ${b0['low']:.2f}–${b0['high']:.2f} 内企稳"
+        return f"{sym} 回踩 ${b0['low']:.2f}–${b0['high']:.2f} 或站稳 ${idx['swing_high_20d']:.2f}"
+    return f"{sym} 守住 ${idx['swing_low_20d']:.2f} 或突破 ${idx['swing_high_20d']:.2f}"
+
+
 def _build_conclusion_draft(macro: dict, vix: dict, qqq: dict, spy: dict, sectors: dict) -> str:
     m_lbl = macro.get("label", "中性")
     v_lbl = vix.get("label", "中性")
@@ -553,20 +774,101 @@ def _build_conclusion_draft(macro: dict, vix: dict, qqq: dict, spy: dict, sector
     else:
         theme = "待开盘确认主线板块"
 
-    wait_txt = "QQQ/SPY 关键支撑位企稳"
-    if qqq.get("ok"):
-        bulls = qqq.get("fvg_bullish") or []
-        if bulls:
-            b0 = bulls[0]
-            wait_txt = f"QQQ 回踩支撑 FVG ${b0['low']:.2f}–${b0['high']:.2f} 或站稳 20D 高点 ${qqq['swing_high_20d']:.2f}"
-        else:
-            wait_txt = f"QQQ 守住 20D 低点 ${qqq['swing_low_20d']:.2f} 或突破 ${qqq['swing_high_20d']:.2f}"
+    parts = [p for p in (_format_index_wait(qqq), _format_index_wait(spy)) if p]
+    wait_txt = "；".join(parts) if parts else "QQQ/SPY 关键支撑位企稳"
 
     return f"现在处于【{m_part}，{v_part}】环境，主线是【{theme}】，我只等【{wait_txt}】出手。"
 
 
+def _build_etf_ref(base_idx: dict, target_sym: str) -> Optional[dict]:
+    """用目标 ETF（如 QQQM/SPYM）与基准 ETF（QQQ/SPY）的实时比值换算关键支撑/阻力 FVG 与 20D 高低"""
+    if not base_idx or not base_idx.get("ok"):
+        return None
+    base_price = _safe_float(base_idx.get("price"))
+    if base_price <= 0:
+        return None
+    df = _fetch_history(target_sym, period="5d")
+    if df.empty:
+        return None
+    closes = df["Close"].dropna()
+    if closes.empty:
+        return None
+    target_price = _safe_float(closes.iloc[-1])
+    if target_price <= 0:
+        return None
+    prev = _safe_float(closes.iloc[-2]) if len(closes) >= 2 else target_price
+    chg_1d = round((target_price - prev) / prev * 100.0, 2) if prev > 0 else 0.0
+    ratio = target_price / base_price
+
+    def _conv(val: float) -> float:
+        return round(val * ratio, 2)
+
+    bull0 = (base_idx.get("fvg_bullish") or [None])[0]
+    bear0 = (base_idx.get("fvg_bearish") or [None])[0]
+    return {
+        "symbol": target_sym,
+        "price": round(target_price, 2),
+        "chg_1d": chg_1d,
+        "ratio": round(ratio, 4),
+        "swing_low_20d": _conv(_safe_float(base_idx.get("swing_low_20d"))),
+        "swing_high_20d": _conv(_safe_float(base_idx.get("swing_high_20d"))),
+        "bull_fvg": (
+            {"low": _conv(bull0["low"]), "high": _conv(bull0["high"]), "in_zone": bool(bull0.get("in_zone"))}
+            if bull0 else None
+        ),
+        "bear_fvg": (
+            {"low": _conv(bear0["low"]), "high": _conv(bear0["high"]), "in_zone": bool(bear0.get("in_zone"))}
+            if bear0 else None
+        ),
+    }
+
+
+def _build_qqqm_ref(qqq: dict) -> Optional[dict]:
+    return _build_etf_ref(qqq, "QQQM")
+
+
+def _build_sector_pair_sync(
+    sectors: dict,
+    sym_a: str,
+    sym_b: str,
+    bull_label: str,
+    bear_label: str,
+    mix_label: str,
+) -> Optional[dict]:
+    """基于已拉取的板块 ETF 数据判断一对核心板块同步强弱（零额外 API 调用）"""
+    rows = (sectors or {}).get("rows") or []
+    by_sym = {r.get("symbol"): r for r in rows if r.get("symbol")}
+    a = by_sym.get(sym_a)
+    b = by_sym.get(sym_b)
+    if not a or not b:
+        return None
+    a1 = _safe_float(a.get("chg_1d"))
+    b1 = _safe_float(b.get("chg_1d"))
+    if a1 >= 0 and b1 >= 0:
+        label, tone = bull_label, "bull"
+    elif a1 < 0 and b1 < 0:
+        label, tone = bear_label, "bear"
+    else:
+        label, tone = mix_label, "warn"
+    return {
+        "label": label,
+        "tone": tone,
+        "sym_a": sym_a,
+        "sym_b": sym_b,
+        "a": {"chg_1d": round(a1, 2), "chg_5d": round(_safe_float(a.get("chg_5d")), 2)},
+        "b": {"chg_1d": round(b1, 2), "chg_5d": round(_safe_float(b.get("chg_5d")), 2)},
+    }
+
+
+def _build_tech_sync(sectors: dict) -> Optional[dict]:
+    res = _build_sector_pair_sync(sectors, "SMH", "XLK", "科技双强共振", "科技双弱承压", "半导体/科技分化")
+    if not res:
+        return None
+    return {**res, "smh": res["a"], "xlk": res["b"]}
+
+
 def run_market_checkup(force_refresh: bool = False) -> dict:
-    """生成 5 格市场体检表数据 + 一句话结论草稿（带 10 分钟线程安全缓存）"""
+    """生成 5 格市场体检表数据 + QQQM 映射/科技同步 + 财报日历 + 新闻中文总结 + 一句话结论草稿（10 分钟线程安全缓存）"""
     global _CHECKUP_CACHE, _CHECKUP_CACHE_TS
 
     now = time.time()
@@ -583,8 +885,15 @@ def run_market_checkup(force_refresh: bool = False) -> dict:
     qqq = _analyze_index("QQQ")
     spy = _analyze_index("SPY")
     sectors = _analyze_sectors()
-    catalysts = _fetch_catalysts()
+    qqqm_ref = _build_qqqm_ref(qqq)
+    spym_ref = _build_etf_ref(spy, "SPYM")
+    tech_sync = _build_tech_sync(sectors)
+    cyclical_sync = _build_sector_pair_sync(
+        sectors, "XLF", "XLI", "周期双强共振", "周期双弱承压", "金融/工业分化"
+    )
+    catalysts, catalysts_source = _fetch_catalysts()
     catalysts_summary = _annotate_and_summarize_catalysts(catalysts)
+    upcoming_earnings = _fetch_upcoming_earnings()
     conclusion_draft = _build_conclusion_draft(macro, vix, qqq, spy, sectors)
 
     payload = {
@@ -597,9 +906,15 @@ def run_market_checkup(force_refresh: bool = False) -> dict:
             "QQQ": qqq,
             "SPY": spy,
         },
+        "qqqm_ref": qqqm_ref,
+        "spym_ref": spym_ref,
+        "tech_sync": tech_sync,
+        "cyclical_sync": cyclical_sync,
         "sectors": sectors,
         "catalysts": catalysts,
+        "catalysts_source": catalysts_source,
         "catalysts_summary": catalysts_summary,
+        "upcoming_earnings": upcoming_earnings,
         "conclusion_draft": conclusion_draft,
     }
 

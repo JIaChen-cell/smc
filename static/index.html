@@ -91,20 +91,11 @@
 
         <button id="btnOpenDca"
                 class="px-3.5 py-2 rounded-xl bg-emerald-600/90 hover:bg-emerald-500 active:scale-[0.99] text-white text-xs font-semibold shadow-lg shadow-emerald-600/20 flex items-center gap-1.5 transition cursor-pointer"
-                title="QQQM 与 SPY 长期定投回撤分档、费率测算与历史回测">
+                title="合并面板：QQQM / SPY 波段评估与回测 + 四档回撤定投买入区与支撑阻力">
           <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" d="M4 19h16M7 15l3-4 4 3 4-7"/>
           </svg>
-          <span>QQQM/SPY 波段评估</span>
-        </button>
-
-        <button id="btnOpenEtf"
-                class="px-3.5 py-2 rounded-xl bg-emerald-600/90 hover:bg-emerald-500 active:scale-[0.99] text-white text-xs font-semibold shadow-lg shadow-emerald-600/20 flex items-center gap-1.5 transition cursor-pointer"
-                title="查看 QQQM / SPY 最佳波段与定投买入区">
-          <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-            <path stroke-linecap="round" stroke-linejoin="round" d="M12 8c-1.657 0-3 .895-3 2s1.343 2 3 2 3 .895 3 2-1.343 2-3 2m0-8V7m0 10v-1m9-4a9 9 0 11-18 0 9 9 0 0118 0z"/>
-          </svg>
-          <span>QQQM / SPY 定投区</span>
+          <span>QQQM/SPY 波段与定投</span>
         </button>
 
         <button id="btnOpenValuation"
@@ -123,6 +114,15 @@
             <path stroke-linecap="round" stroke-linejoin="round" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"/>
           </svg>
           <span>市场体检表</span>
+        </button>
+
+        <button id="btnOpenOutlook"
+                class="px-3.5 py-2 rounded-xl bg-fuchsia-600/90 hover:bg-fuchsia-500 active:scale-[0.99] text-white text-xs font-semibold shadow-lg shadow-fuchsia-600/20 flex items-center gap-1.5 transition cursor-pointer"
+                title="基金经理视角：区间复盘归因、跨资产与板块主线、多情景前瞻推演、触发/失效位与仓位风险管理">
+          <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M3 3v18h18M7 14l4-4 3 3 5-6"/>
+          </svg>
+          <span>专业复盘与预判</span>
         </button>
 
         <button id="btnSavePng"
@@ -393,6 +393,13 @@
         <button id="btnCloseDca" class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-xs transition cursor-pointer">关闭</button>
       </div>
 
+      <!-- 合并标签栏 -->
+      <div class="px-5 py-2 border-b border-slate-800/90 bg-slate-900/80 flex items-center gap-2 text-xs">
+        <button id="tabBtnDcaMain" type="button" class="px-3 py-1.5 rounded-lg bg-emerald-600 text-white font-semibold transition cursor-pointer">波段评估与回测</button>
+        <button id="tabBtnEtfZones" type="button" class="px-3 py-1.5 rounded-lg bg-slate-800 text-slate-300 hover:text-white font-medium transition cursor-pointer">四档定投区与支撑</button>
+      </div>
+
+      <div id="dcaTabPanel" class="flex-1 flex flex-col overflow-hidden">
       <!-- 参数控制栏 -->
       <div class="px-5 py-3 border-b border-slate-800/90 bg-slate-950/60 flex flex-wrap items-center gap-3 text-xs">
         <label class="flex items-center gap-1.5 text-slate-300">
@@ -513,33 +520,25 @@
           </p>
         </div>
       </div>
-    </div>
-  </div>
+      </div><!-- /dcaTabPanel -->
 
-  <!-- QQQM / SPY 波段与定投买入区弹窗 -->
-  <div id="etfModal" class="fixed inset-0 z-40 hidden bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
-    <div class="w-full max-w-6xl max-h-[88vh] bg-slate-900 border border-slate-700/80 rounded-2xl shadow-2xl flex flex-col overflow-hidden">
-      <div class="px-5 py-3.5 border-b border-slate-800 flex items-center justify-between gap-3 bg-slate-900/95">
-        <div>
-          <h2 class="text-sm sm:text-base font-bold text-white flex items-center gap-2">
-            <span>QQQM / SPY 最佳波段 &amp; 定投买入区</span>
+      <div id="etfTabPanel" class="hidden flex-1 flex flex-col overflow-hidden">
+        <div class="px-5 py-2.5 border-b border-slate-800/80 bg-slate-950/60 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div class="flex items-center gap-2 min-w-0">
             <span id="etfBadge" class="px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">待加载</span>
-          </h2>
-          <p id="etfMeta" class="text-[11px] text-slate-400 mt-0.5">结合 52 周高点回撤档位、MA50/MA120/MA200 均线、RSI(14) 与日线 SMC FVG/iFVG 支撑</p>
-        </div>
-        <div class="flex items-center gap-2">
-          <button id="btnRefreshEtf" class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer">
+            <span id="etfMeta" class="text-[11px] text-slate-400 truncate">结合 52 周高点回撤档位、MA50/MA120/MA200 均线、RSI(14) 与日线 SMC FVG/iFVG 支撑</span>
+          </div>
+          <button id="btnRefreshEtf" type="button" class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer shrink-0">
             <svg id="etfSpinner" class="w-3.5 h-3.5 hidden animate-spin" fill="none" viewBox="0 0 24 24">
               <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
               <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z"></path>
             </svg>
             <span>刷新数据</span>
           </button>
-          <button id="btnCloseEtf" class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-xs transition cursor-pointer">关闭</button>
         </div>
-      </div>
-      <div id="etfContent" class="flex-1 overflow-auto p-4 grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <div class="col-span-full text-center py-12 text-xs text-slate-500">点击打开自动计算 QQQM / SPY 最新买入区间...</div>
+        <div id="etfContent" class="flex-1 overflow-auto p-4 grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div class="col-span-full text-center py-12 text-xs text-slate-500">切换至此标签自动计算 QQQM / SPY 最新四档买入区间...</div>
+        </div>
       </div>
     </div>
   </div>
@@ -618,9 +617,75 @@
     </div>
   </div>
 
+  <!-- 基金经理专业复盘与前瞻预判弹窗 -->
+  <div id="outlookModal" class="fixed inset-0 z-50 hidden bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="w-full max-w-7xl max-h-[92vh] bg-slate-900 border border-fuchsia-500/30 rounded-2xl shadow-2xl flex flex-col overflow-hidden">
+      <div class="px-5 py-3.5 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3 bg-slate-900/95">
+        <div>
+          <h2 class="text-sm sm:text-base font-bold text-white flex items-center gap-2">
+            <span>基金经理复盘与市场前瞻</span>
+            <span id="outlookBadge" class="px-2 py-0.5 rounded-full text-[11px] font-medium bg-fuchsia-500/15 text-fuchsia-300 border border-fuchsia-500/30">待生成</span>
+          </h2>
+          <p id="outlookMeta" class="text-[11px] text-slate-400 mt-0.5">区间收益与超额归因 · 回撤/波动/Beta · 跨资产与板块主线 · 多情景概率与触发/失效位 · 风险预算</p>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <button id="btnCopyOutlook" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium border border-slate-700 transition cursor-pointer">复制报告</button>
+          <button id="btnCopyOutlookAi" class="px-3 py-1.5 rounded-lg bg-indigo-600/80 hover:bg-indigo-500 text-white text-xs font-medium transition cursor-pointer" title="复制完整量化摘要，交给大模型做反方挑战与压力测试">复制 AI 复核指令</button>
+          <button id="btnRunOutlook" class="px-3 py-1.5 rounded-lg bg-fuchsia-600 hover:bg-fuchsia-500 text-white text-xs font-semibold transition cursor-pointer">生成 / 刷新</button>
+          <button id="btnCloseOutlook" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-xs transition cursor-pointer">关闭</button>
+        </div>
+      </div>
+
+      <div class="px-5 py-3 border-b border-slate-800/90 bg-slate-950/60 flex flex-wrap items-center gap-3 text-xs">
+        <label class="flex items-center gap-1.5 text-slate-300">
+          <span class="text-slate-400">分析范围</span>
+          <select id="outScope" class="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-xs text-white focus:outline-none focus:border-fuchsia-500">
+            <option value="both" selected>大盘 SPY + 对比标的（默认 QQQ）</option>
+            <option value="market">仅大盘市场 SPY</option>
+            <option value="symbol">仅指定标的</option>
+          </select>
+        </label>
+        <label class="flex items-center gap-1.5 text-slate-300">
+          <span class="text-slate-400">对比标的</span>
+          <input id="outSymbol" type="text" value="QQQ" maxlength="15"
+                 class="w-24 bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-xs text-white font-mono-num uppercase focus:outline-none focus:border-fuchsia-500" />
+        </label>
+        <div class="flex items-center gap-1">
+          <button type="button" data-sym="QQQM" class="out-quick-sym px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-[10px] font-mono-num text-cyan-200 border border-slate-700 transition cursor-pointer">QQQM</button>
+          <button type="button" data-sym="SPYM" class="out-quick-sym px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-[10px] font-mono-num text-emerald-200 border border-slate-700 transition cursor-pointer">SPYM</button>
+          <button type="button" data-sym="QQQ" class="out-quick-sym px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-[10px] font-mono-num text-slate-300 border border-slate-700 transition cursor-pointer">QQQ</button>
+          <button type="button" data-sym="SPY" class="out-quick-sym px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-[10px] font-mono-num text-slate-300 border border-slate-700 transition cursor-pointer">SPY</button>
+        </div>
+        <label class="flex items-center gap-1.5 text-slate-300">
+          <span class="text-slate-400">复盘窗口</span>
+          <select id="outReview" class="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-xs text-white focus:outline-none focus:border-fuchsia-500">
+            <option value="1w">近 1 周</option>
+            <option value="1m" selected>近 1 月</option>
+            <option value="3m">近 1 季</option>
+            <option value="6m">近半年</option>
+          </select>
+        </label>
+        <label class="flex items-center gap-1.5 text-slate-300">
+          <span class="text-slate-400">预判周期</span>
+          <select id="outHorizon" class="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-xs text-white focus:outline-none focus:border-fuchsia-500">
+            <option value="1w">未来 1 周</option>
+            <option value="1m" selected>未来 1 月</option>
+            <option value="3m">未来 1 季</option>
+          </select>
+        </label>
+        <span class="text-[11px] text-slate-500 ml-auto">情景推演 ≠ 涨跌承诺 · 所有关键结论绑定触发位与失效位</span>
+      </div>
+
+      <div id="outlookBody" class="flex-1 overflow-auto p-4 space-y-4">
+        <div class="py-14 text-center text-xs text-slate-400">正在生成基金经理视角复盘与前瞻报告...</div>
+      </div>
+    </div>
+  </div>
+
   <script src="/static/app.js"></script>
-  <script src="/static/etf.js"></script>
+  <script src="/static/etf.js?v=2"></script>
   <script src="/static/valuation.js"></script>
-  <script src="/static/market_checkup.js"></script>
+  <script src="/static/market_checkup.js?v=10"></script>
+  <script src="/static/outlook.js?v=6"></script>
 </body>
 </html>
